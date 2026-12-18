@@ -95,8 +95,15 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class EditorActivity : ComponentActivity() {
+
     override fun onCreate(savedInstanceState: Bundle?) {
-        disableOpenTransition()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION") overridePendingTransition(0, 0)
+        }
+
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {

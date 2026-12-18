@@ -32,7 +32,7 @@
             android:launchMode="singleInstance"
             android:noHistory="true"
             android:taskAffinity=""
-            android:theme="@style/Theme.SafeShot.Trigger">
+            android:theme="@android:style/Theme.NoDisplay">
             <intent-filter>
                 <action android:name="com.safeshot.app.action.QUICK_CAPTURE" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -56,10 +56,13 @@
         </activity>
 
         <!-- Layer 2: Lean One UI Redaction Editor -->
+        <!-- Layer 2: Lean One UI Redaction Editor -->
         <activity
             android:name=".ui.EditorActivity"
+            android:excludeFromRecents="true"
             android:exported="false"
-            android:launchMode="singleTop"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.safeshot.app.editor"
             android:theme="@style/Theme.SafeShot.Editor" />
 
         <!-- Phase 0 Diagnostic / Error Screen -->

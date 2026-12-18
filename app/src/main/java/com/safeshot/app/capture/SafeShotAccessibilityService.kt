@@ -1,6 +1,7 @@
 package com.safeshot.app.capture
 
 import android.accessibilityservice.AccessibilityService
+import android.app.ActivityOptions
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
@@ -179,9 +180,14 @@ class SafeShotAccessibilityService : AccessibilityService() {
         CaptureSessionStore.update(result)
         val target = if (result.bitmap != null && result.error == null) EditorActivity::class.java else CaptureDebugActivity::class.java
         val intent = Intent(this, target).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION
+            )
         }
-        startActivity(intent)
+        val options = ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle()
+        startActivity(intent, options)
     }
 
     private fun queryStatusBarHeightPx(): Int {
