@@ -59,7 +59,8 @@
         <activity
             android:name=".ui.EditorActivity"
             android:exported="false"
-            android:launchMode="singleTop" />
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.SafeShot.Editor" />
 
         <!-- Phase 0 Diagnostic / Error Screen -->
         <activity

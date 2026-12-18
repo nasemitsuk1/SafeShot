@@ -2,6 +2,14 @@
 <resources>
     <style name="Theme.SafeShot" parent="android:Theme.Material.NoActionBar" />
 
+    <!-- Zero-flicker full-screen editor theme so LumaVeil freezes the live screen seamlessly -->
+    <style name="Theme.SafeShot.Editor" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:windowContentOverlay">@null</item>
+    </style>
+
     <!-- Zero-animation transparent trigger theme to suppress One UI task-switch/icon morph -->
     <style name="Theme.SafeShot.Trigger" parent="android:Theme.Translucent.NoTitleBar">
         <item name="android:windowIsTranslucent">true</item>

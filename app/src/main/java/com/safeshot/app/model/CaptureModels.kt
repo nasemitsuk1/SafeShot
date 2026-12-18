@@ -7,7 +7,8 @@ enum class CaptureSource(val displayName: String) {
     OHO_SHORTCUT("OHO+ / Shortcut"),
     QUICK_SETTINGS_TILE("Quick Settings Tile"),
     SYSTEM_SHARE("System Share (No A11y)"),
-    MANUAL_SELF_TEST("In-App Self-Test")
+    MANUAL_SELF_TEST("In-App Self-Test"),
+    ANIMATION_SANDBOX("LumaVeil Sandbox")
 }
 
 data class CaptureResult(
@@ -18,7 +19,8 @@ data class CaptureResult(
     val appliedDelayMs: Long,
     val statusBarHeightPx: Int,
     val error: CaptureError? = null,
-    val warningMessage: String? = null
+    val warningMessage: String? = null,
+    val initialDocument: EditorDocument? = null
 )
 
 data class CaptureError(

@@ -9,3 +9,12 @@ import com.safeshot.app.model.RedactionItem
 interface PrivacyDetector {
     suspend fun detect(bitmap: Bitmap): List<RedactionItem>
 }
+
+/**
+ * Process-wide registry so Layer 4 on-device OCR/vision detection executes concurrently
+ * underneath Phase 1 of the LumaVeil transition.
+ */
+object PrivacyDetectorRegistry {
+    @Volatile
+    var activeDetector: PrivacyDetector? = null
+}

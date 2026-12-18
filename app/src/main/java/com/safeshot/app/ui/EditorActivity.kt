@@ -1,7 +1,9 @@
 package com.safeshot.app.ui
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -13,6 +15,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -31,9 +34,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.systemGestureExclusion
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -46,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +56,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -61,6 +65,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -68,20 +73,30 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import com.safeshot.app.animation.EditorTransitionBitmapBuilder
+import com.safeshot.app.animation.LumaVeilOverlay
 import com.safeshot.app.capture.CaptureSessionStore
+import com.safeshot.app.capture.CaptureSettingsStore
+import com.safeshot.app.detection.PrivacyDetectorRegistry
 import com.safeshot.app.editor.DefaultEditorStateController
 import com.safeshot.app.editor.EditorCanvas
 import com.safeshot.app.export.MediaStoreSafeExporter
 import com.safeshot.app.model.CaptureResult
+import com.safeshot.app.model.CaptureSource
 import com.safeshot.app.model.EditorDocument
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class EditorActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        disableOpenTransition()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
@@ -108,6 +123,20 @@ class EditorActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        disableOpenTransition()
+        super.onNewIntent(intent)
+    }
+
+    private fun disableOpenTransition() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
+    }
 }
 
 @Composable
@@ -123,16 +152,62 @@ private fun EditorScreen(
 
     val exporter = remember(context) { MediaStoreSafeExporter(context.applicationContext) }
 
-    val controller = remember(capture.capturedAtMillis) {
-        DefaultEditorStateController(
-            initialDocument = EditorDocument(
-                cropStatusBar = false,
-                items = emptyList()
-            )
+    val initialBaseDocument = remember(capture.capturedAtMillis) {
+        capture.initialDocument ?: EditorDocument(
+            cropStatusBar = CaptureSettingsStore.getAutoCropStatusBar(context),
+            items = emptyList()
         )
     }
 
+    val controller = remember(capture.capturedAtMillis) {
+        DefaultEditorStateController(initialDocument = initialBaseDocument)
+    }
+
     val uiState by controller.uiState.collectAsState()
+
+    // LumaVeil transition settings & replay state
+    val animEnabled = remember(capture.capturedAtMillis) {
+        CaptureSettingsStore.getAnimationEnabled(context)
+    }
+    val animDurationMs = remember(capture.capturedAtMillis) {
+        CaptureSettingsStore.getAnimationDurationMs(context)
+    }
+    val animThemeMode = remember(capture.capturedAtMillis) {
+        CaptureSettingsStore.getAnimationThemeMode(context)
+    }
+
+    var replayGeneration by remember(capture.capturedAtMillis) { mutableIntStateOf(0) }
+    var isPlayingVeil by remember(capture.capturedAtMillis) { mutableStateOf(animEnabled) }
+    var targetPreviewBitmap by remember(capture.capturedAtMillis) { mutableStateOf<Bitmap?>(null) }
+    val capsuleEntrance = remember(capture.capturedAtMillis) {
+        Animatable(if (animEnabled) 0f else 1f)
+    }
+
+    // Concurrent privacy detection + transition target bitmap preparation during Phase 1 wave
+    LaunchedEffect(capture.capturedAtMillis, replayGeneration) {
+        val densityScalar = density.density
+        val preparedBitmap = withContext(Dispatchers.Default) {
+            var activeDoc = if (replayGeneration == 0) initialBaseDocument else controller.uiState.value.document
+            if (replayGeneration == 0 && capture.initialDocument == null) {
+                val detected = runCatching {
+                    PrivacyDetectorRegistry.activeDetector?.detect(bitmap)
+                }.getOrNull()
+                if (!detected.isNullOrEmpty()) {
+                    activeDoc = activeDoc.copy(items = detected)
+                    withContext(Dispatchers.Main) {
+                        controller.replaceBaseDocument(activeDoc)
+                    }
+                }
+            }
+            EditorTransitionBitmapBuilder.buildTargetBitmap(
+                original = bitmap,
+                document = activeDoc,
+                statusBarHeightPx = capture.statusBarHeightPx,
+                density = densityScalar
+            )
+        }
+        targetPreviewBitmap = preparedBitmap
+    }
 
     var documentRevision by remember(capture.capturedAtMillis) { mutableIntStateOf(0) }
     var lastObservedDocument by remember(capture.capturedAtMillis) { mutableStateOf(uiState.document) }
@@ -165,6 +240,7 @@ private fun EditorScreen(
     }
     val topMarginPx = with(density) { 12.dp.toPx() }
     val bottomMarginPx = with(density) { 24.dp.toPx() }
+    val capsuleSlideDistancePx = with(density) { 96.dp.toPx() }
 
     var containerHeightPx by remember { mutableIntStateOf(0) }
     var capsuleHeightPx by remember { mutableIntStateOf(0) }
@@ -183,6 +259,28 @@ private fun EditorScreen(
             } else {
                 offsetY.snapTo(offsetY.value.coerceIn(topAnchorY, bottomAnchorY))
             }
+        }
+    }
+
+    fun triggerCapsuleSpringEntrance() {
+        scope.launch {
+            capsuleEntrance.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.76f,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
+        }
+    }
+
+    fun triggerSandboxReplay() {
+        scope.launch {
+            offsetY.snapTo(bottomAnchorY)
+            capsuleEntrance.snapTo(0f)
+            targetPreviewBitmap = null
+            replayGeneration += 1
+            isPlayingVeil = true
         }
     }
 
@@ -261,48 +359,97 @@ private fun EditorScreen(
             onCommitBoundsChange = { controller.commitBoundsChange() }
         )
 
-        // Draggable Samsung One UI-style floating pill capsule (top/bottom magnetic snap)
+        // Gemini LumaVeil OpenGL ES 3.0 transition overlay (Phase 1 wave -> Phase 2 Apparition reveal)
+        if (isPlayingVeil) {
+            key(capture.capturedAtMillis, replayGeneration) {
+                LumaVeilOverlay(
+                    rawBitmap = bitmap,
+                    targetBitmap = targetPreviewBitmap,
+                    themeMode = animThemeMode,
+                    totalDurationMs = animDurationMs,
+                    onBottomBarCue = { triggerCapsuleSpringEntrance() },
+                    onFinished = {
+                        isPlayingVeil = false
+                        if (capsuleEntrance.value < 0.99f) {
+                            triggerCapsuleSpringEntrance()
+                        }
+                    }
+                )
+            }
+        }
+
+        // Sandbox-only quick replay pill so transition speed/feel can be re-triggered in 1 tap
+        if (capture.source == CaptureSource.ANIMATION_SANDBOX && !isPlayingVeil) {
+            val secsLabel = String.format(Locale.US, "%.2fs", animDurationMs / 1000f)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = with(density) { (topAnchorY).toDp() }, end = 16.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xD923252A))
+                    .border(0.8.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                    .clickable { triggerSandboxReplay() }
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "↻ Replay ($secsLabel)",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        // Draggable Samsung One UI-style floating pill capsule (springs up as Apparition reveals)
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .offset { IntOffset(x = 0, y = offsetY.value.roundToInt()) }
-                .graphicsLayer { alpha = if (initializedOffset) 1f else 0f }
+                .graphicsLayer {
+                    val progress = capsuleEntrance.value
+                    alpha = if (initializedOffset) progress.coerceIn(0f, 1f) else 0f
+                    translationY = (1f - progress) * capsuleSlideDistancePx
+                }
                 .systemGestureExclusion()
                 .onSizeChanged { capsuleHeightPx = it.height }
         ) {
             OneUiFloatingCapsule(
                 currentOffsetY = { offsetY.value },
-                canUndo = uiState.canUndo && !isBusy,
-                canRedo = uiState.canRedo && !isBusy,
+                canUndo = uiState.canUndo && !isBusy && !isPlayingVeil,
+                canRedo = uiState.canRedo && !isBusy && !isPlayingVeil,
                 isSaving = isSaving,
                 isSharing = isSharing,
-                isBusy = isBusy,
+                isBusy = isBusy || isPlayingVeil,
                 onUndo = { controller.undo() },
                 onRedo = { controller.redo() },
                 onSave = { handleSave() },
                 onShare = { handleShare() },
                 onDelete = { if (!isBusy) onClose() },
                 onDragDelta = { deltaY ->
-                    scope.launch {
-                        offsetY.snapTo((offsetY.value + deltaY).coerceIn(topAnchorY, bottomAnchorY))
+                    if (!isPlayingVeil) {
+                        scope.launch {
+                            offsetY.snapTo((offsetY.value + deltaY).coerceIn(topAnchorY, bottomAnchorY))
+                        }
                     }
                 },
                 onDragRelease = { lastDeltaY ->
-                    scope.launch {
-                        val midY = (topAnchorY + bottomAnchorY) / 2f
-                        val snapToTop = when {
-                            lastDeltaY < -14f -> true
-                            lastDeltaY > 14f -> false
-                            else -> offsetY.value < midY
-                        }
-                        val targetY = if (snapToTop) topAnchorY else bottomAnchorY
-                        offsetY.animateTo(
-                            targetValue = targetY,
-                            animationSpec = spring(
-                                dampingRatio = 0.78f,
-                                stiffness = Spring.StiffnessMediumLow
+                    if (!isPlayingVeil) {
+                        scope.launch {
+                            val midY = (topAnchorY + bottomAnchorY) / 2f
+                            val snapToTop = when {
+                                lastDeltaY < -14f -> true
+                                lastDeltaY > 14f -> false
+                                else -> offsetY.value < midY
+                            }
+                            val targetY = if (snapToTop) topAnchorY else bottomAnchorY
+                            offsetY.animateTo(
+                                targetValue = targetY,
+                                animationSpec = spring(
+                                    dampingRatio = 0.78f,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
                             )
-                        )
+                        }
                     }
                 }
             )

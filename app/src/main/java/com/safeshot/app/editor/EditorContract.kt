@@ -26,6 +26,7 @@ interface EditorStateController {
     fun updateItemBoundsPreview(id: String, newBoundsPx: RectF)
     fun commitBoundsChange()
     fun toggleCropStatusBar()
+    fun replaceBaseDocument(doc: EditorDocument)
     fun undo()
     fun redo()
     fun reset()

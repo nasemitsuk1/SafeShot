@@ -106,6 +106,20 @@ class DefaultEditorStateController(
         commitDocument(nextDoc, current.selectedId)
     }
 
+    override fun replaceBaseDocument(doc: EditorDocument) {
+        val copy = doc.deepCopy()
+        history.clear()
+        history.add(copy)
+        historyIndex = 0
+        hasPendingPreviewMutation = false
+        _uiState.value = EditorUiState(
+            document = copy.deepCopy(),
+            selectedId = copy.items.firstOrNull { it.isEnabled }?.id,
+            canUndo = false,
+            canRedo = false
+        )
+    }
+
     override fun undo() {
         if (historyIndex <= 0) return
         historyIndex--

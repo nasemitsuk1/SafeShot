@@ -1,16 +1,22 @@
 package com.safeshot.app.capture
 
 import android.content.Context
+import com.safeshot.app.animation.LumaVeilThemeMode
 
 object CaptureSettingsStore {
     private const val PREF_NAME = "safeshot_capture_prefs"
     private const val KEY_OHO_DELAY_MS = "oho_delay_ms"
     private const val KEY_TILE_DELAY_MS = "tile_delay_ms"
     private const val KEY_AUTO_CROP_STATUS_BAR = "auto_crop_status_bar"
+    private const val KEY_ANIMATION_ENABLED = "luma_veil_enabled"
+    private const val KEY_ANIMATION_DURATION_MS = "luma_veil_duration_ms"
+    private const val KEY_ANIMATION_THEME_MODE = "luma_veil_theme_mode"
 
     const val DEFAULT_OHO_DELAY_MS = 180L
     const val DEFAULT_TILE_DELAY_MS = 500L
     const val DEFAULT_AUTO_CROP_STATUS_BAR = false
+    const val DEFAULT_ANIMATION_ENABLED = true
+    const val DEFAULT_ANIMATION_DURATION_MS = 1000L
 
     fun getOhoDelayMs(context: Context): Long {
         return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -45,6 +51,44 @@ object CaptureSettingsStore {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_AUTO_CROP_STATUS_BAR, enabled)
+            .apply()
+    }
+
+    fun getAnimationEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_ANIMATION_ENABLED, DEFAULT_ANIMATION_ENABLED)
+    }
+
+    fun setAnimationEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ANIMATION_ENABLED, enabled)
+            .apply()
+    }
+
+    fun getAnimationDurationMs(context: Context): Long {
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_ANIMATION_DURATION_MS, DEFAULT_ANIMATION_DURATION_MS)
+            .coerceIn(450L, 2200L)
+    }
+
+    fun setAnimationDurationMs(context: Context, durationMs: Long) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_ANIMATION_DURATION_MS, durationMs.coerceIn(450L, 2200L))
+            .apply()
+    }
+
+    fun getAnimationThemeMode(context: Context): LumaVeilThemeMode {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ANIMATION_THEME_MODE, LumaVeilThemeMode.SYSTEM.storageKey)
+        return LumaVeilThemeMode.fromKey(raw)
+    }
+
+    fun setAnimationThemeMode(context: Context, mode: LumaVeilThemeMode) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ANIMATION_THEME_MODE, mode.storageKey)
             .apply()
     }
 }

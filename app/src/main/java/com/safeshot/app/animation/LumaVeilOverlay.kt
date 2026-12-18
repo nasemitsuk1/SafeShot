@@ -1,0 +1,159 @@
+package com.safeshot.app.animation
+
+import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
+import android.view.TextureView
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.viewinterop.AndroidView
+
+/**
+ * Full-screen Compose wrapper around LumaVeilGlRenderer:
+ * - Holds a zero-latency frozen raw screenshot frame until OpenGL ES 3.0 swaps its very first frame
+ *   (preventing any 1-frame SurfaceTexture black flash).
+ * - Smoothly dissolves over 85ms once apparition reaches 1.0 onto the underlying live EditorCanvas,
+ *   then tears down the EGL context so idle editing consumes 0% GPU.
+ */
+@Composable
+fun LumaVeilOverlay(
+    rawBitmap: Bitmap,
+    targetBitmap: Bitmap?,
+    themeMode: LumaVeilThemeMode,
+    totalDurationMs: Long,
+    onBottomBarCue: () -> Unit,
+    onFinished: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val systemDark = isSystemInDarkTheme()
+    val useDarkVeil = when (themeMode) {
+        LumaVeilThemeMode.SYSTEM -> systemDark
+        LumaVeilThemeMode.DARK -> true
+        LumaVeilThemeMode.LIGHT -> false
+    }
+    val preset = remember(useDarkVeil) {
+        if (useDarkVeil) LumaVeilPreset.DARK else LumaVeilPreset.LIGHT
+    }
+
+    val latestOnBottomBarCue by rememberUpdatedState(onBottomBarCue)
+    val latestOnFinished by rememberUpdatedState(onFinished)
+
+    var firstGlFrameReady by remember { mutableStateOf(false) }
+    var glAnimDone by remember { mutableStateOf(false) }
+    val overlayAlpha = remember { Animatable(1f) }
+    val rawImageBitmap = remember(rawBitmap) { rawBitmap.asImageBitmap() }
+
+    val renderer = remember(rawBitmap, preset, totalDurationMs) {
+        LumaVeilGlRenderer(
+            rawBitmap = rawBitmap,
+            initialTargetBitmap = targetBitmap,
+            preset = preset,
+            totalDurationMs = totalDurationMs,
+            onFirstFrameRendered = { firstGlFrameReady = true },
+            onBottomBarCue = { latestOnBottomBarCue() },
+            onAnimationComplete = { glAnimDone = true }
+        )
+    }
+
+    LaunchedEffect(renderer, targetBitmap) {
+        if (targetBitmap != null) {
+            renderer.submitTargetBitmap(targetBitmap)
+        }
+    }
+
+    LaunchedEffect(glAnimDone) {
+        if (glAnimDone) {
+            overlayAlpha.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 85, easing = LinearOutSlowInEasing)
+            )
+            renderer.release()
+            latestOnFinished()
+        }
+    }
+
+    DisposableEffect(renderer) {
+        onDispose {
+            renderer.release()
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .graphicsLayer { alpha = overlayAlpha.value }
+            // Absorb stray touches while the 1.0s veil transition is actively playing
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            }
+    ) {
+        // Frame-0 instant frozen screenshot shield until TextureView swaps its first GL frame
+        if (!firstGlFrameReady) {
+            Image(
+                bitmap = rawImageBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            )
+        }
+
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                TextureView(ctx).apply {
+                    isOpaque = false
+                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(
+                            surface: SurfaceTexture,
+                            width: Int,
+                            height: Int
+                        ) {
+                            renderer.start(surface, width, height)
+                        }
+
+                        override fun onSurfaceTextureSizeChanged(
+                            surface: SurfaceTexture,
+                            width: Int,
+                            height: Int
+                        ) {
+                            renderer.updateSize(width, height)
+                        }
+
+                        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                            renderer.release()
+                            return true
+                        }
+
+                        override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                    }
+                }
+            }
+        )
+    }
+}
