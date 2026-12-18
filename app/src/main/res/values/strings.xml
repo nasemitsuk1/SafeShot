@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SafeShot</string>
+    <string name="accessibility_service_label">SafeShot Capture Service</string>
+    <string name="accessibility_service_description">Captures the current screen only when you explicitly trigger a gesture or Quick Settings tile. 100% offline, no network access, never reads text inputs or passwords.</string>
+    <string name="tile_label">SafeShot</string>
+    <string name="shortcut_capture_short">Quick Capture</string>
+    <string name="shortcut_capture_long">SafeShot : Quick Capture</string>
+    <string name="share_receiver_label">Redact with SafeShot</string>
+</resources>
