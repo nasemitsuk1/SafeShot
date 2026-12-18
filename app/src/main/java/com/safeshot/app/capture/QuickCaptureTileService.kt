@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import com.safeshot.app.model.CaptureSource
 
 class QuickCaptureTileService : TileService() {
 
@@ -12,7 +13,8 @@ class QuickCaptureTileService : TileService() {
         super.onStartListening()
         val tile = qsTile ?: return
         val running = SafeShotAccessibilityService.isRunning.value
-        tile.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        // One-shot action tile: stay inactive (neutral) rather than permanently lit up
+        tile.state = Tile.STATE_INACTIVE
         tile.subtitle = if (running) "Tap to capture" else "Setup required"
         tile.updateTile()
     }

@@ -6,8 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * In-process capture session store to avoid passing large Bitmaps through Intents
- * and triggering TransactionTooLargeException.
+ * 进程内截图会话存储，避免通过 Intent 传递大 Bitmap 触发 TransactionTooLargeException。
  */
 object CaptureSessionStore {
     private val _latestResult = MutableStateFlow<CaptureResult?>(null)

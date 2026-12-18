@@ -126,7 +126,7 @@ private fun MainSetupScreen(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "Phase 0 · Trigger Verification Shell",
+                text = "Offline Redaction Editor · Dual-Save Export",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -192,6 +192,7 @@ private fun MainSetupScreen(
                     }
                 }
             }
+
 
             Card(
                 shape = RoundedCornerShape(24.dp),

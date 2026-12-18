@@ -18,6 +18,7 @@ import com.safeshot.app.model.CaptureError
 import com.safeshot.app.model.CaptureResult
 import com.safeshot.app.model.CaptureSource
 import com.safeshot.app.ui.CaptureDebugActivity
+import com.safeshot.app.ui.EditorActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -176,7 +177,8 @@ class SafeShotAccessibilityService : AccessibilityService() {
 
     private fun deliverResult(result: CaptureResult) {
         CaptureSessionStore.update(result)
-        val intent = Intent(this, CaptureDebugActivity::class.java).apply {
+        val target = if (result.bitmap != null && result.error == null) EditorActivity::class.java else CaptureDebugActivity::class.java
+        val intent = Intent(this, target).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         startActivity(intent)

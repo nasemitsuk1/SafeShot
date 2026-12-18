@@ -1,0 +1,646 @@
+package com.safeshot.app.ui
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import com.safeshot.app.capture.CaptureSessionStore
+import com.safeshot.app.editor.DefaultEditorStateController
+import com.safeshot.app.editor.EditorCanvas
+import com.safeshot.app.export.MediaStoreSafeExporter
+import com.safeshot.app.model.CaptureResult
+import com.safeshot.app.model.EditorDocument
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+class EditorActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            SafeShotTheme {
+                val result by CaptureSessionStore.latestResult.collectAsState()
+                val capture = result
+                if (capture?.bitmap == null) {
+                    EmptyCaptureFallback(
+                        onOpenDebug = {
+                            startActivity(Intent(this, CaptureDebugActivity::class.java))
+                            finish()
+                        },
+                        onClose = { finish() }
+                    )
+                } else {
+                    EditorScreen(
+                        capture = capture,
+                        onClose = { finish() },
+                        onLaunchShare = { redactedUri ->
+                            startActivity(MediaStoreSafeExporter.buildShareIntent(redactedUri))
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditorScreen(
+    capture: CaptureResult,
+    onClose: () -> Unit,
+    onLaunchShare: (Uri) -> Unit
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val bitmap = capture.bitmap ?: return
+
+    val exporter = remember(context) { MediaStoreSafeExporter(context.applicationContext) }
+
+    val controller = remember(capture.capturedAtMillis) {
+        DefaultEditorStateController(
+            initialDocument = EditorDocument(
+                cropStatusBar = false,
+                items = emptyList()
+            )
+        )
+    }
+
+    val uiState by controller.uiState.collectAsState()
+
+    var documentRevision by remember(capture.capturedAtMillis) { mutableIntStateOf(0) }
+    var lastObservedDocument by remember(capture.capturedAtMillis) { mutableStateOf(uiState.document) }
+    var savedRevision by remember(capture.capturedAtMillis) { mutableIntStateOf(-1) }
+    var lastRedactedUri by remember(capture.capturedAtMillis) { mutableStateOf<Uri?>(null) }
+
+    var isSaving by remember { mutableStateOf(false) }
+    var isSharing by remember { mutableStateOf(false) }
+    val isBusy = isSaving || isSharing
+
+    LaunchedEffect(uiState.document) {
+        if (uiState.document != lastObservedDocument) {
+            lastObservedDocument = uiState.document
+            documentRevision += 1
+        }
+    }
+
+    // Safe area insets for magnetic top/bottom docking
+    val topInsetsPx = with(density) {
+        WindowInsets.statusBars.union(WindowInsets.displayCutout)
+            .asPaddingValues()
+            .calculateTopPadding()
+            .toPx()
+    }
+    val bottomInsetsPx = with(density) {
+        WindowInsets.navigationBars
+            .asPaddingValues()
+            .calculateBottomPadding()
+            .toPx()
+    }
+    val topMarginPx = with(density) { 12.dp.toPx() }
+    val bottomMarginPx = with(density) { 24.dp.toPx() }
+
+    var containerHeightPx by remember { mutableIntStateOf(0) }
+    var capsuleHeightPx by remember { mutableIntStateOf(0) }
+    var initializedOffset by remember { mutableStateOf(false) }
+    val offsetY = remember { Animatable(0f) }
+
+    val topAnchorY = topInsetsPx + topMarginPx
+    val bottomAnchorY = (containerHeightPx - bottomInsetsPx - bottomMarginPx - capsuleHeightPx)
+        .coerceAtLeast(topAnchorY)
+
+    LaunchedEffect(containerHeightPx, capsuleHeightPx, bottomAnchorY) {
+        if (containerHeightPx > 0 && capsuleHeightPx > 0) {
+            if (!initializedOffset) {
+                offsetY.snapTo(bottomAnchorY)
+                initializedOffset = true
+            } else {
+                offsetY.snapTo(offsetY.value.coerceIn(topAnchorY, bottomAnchorY))
+            }
+        }
+    }
+
+    fun handleSave() {
+        if (isBusy) return
+        if (savedRevision == documentRevision && lastRedactedUri != null) {
+            Toast.makeText(context, "Saved", Toast.LENGTH_SHORT).show()
+            onClose()
+            return
+        }
+        val revSnapshot = documentRevision
+        val docSnapshot = uiState.document
+        isSaving = true
+        scope.launch {
+            val result = exporter.export(
+                original = bitmap,
+                document = docSnapshot,
+                statusBarHeightPx = capture.statusBarHeightPx
+            )
+            isSaving = false
+            result.onSuccess { exportResult ->
+                savedRevision = revSnapshot
+                lastRedactedUri = exportResult.redactedUri
+                Toast.makeText(context, "Saved", Toast.LENGTH_SHORT).show()
+                onClose()
+            }.onFailure {
+                Toast.makeText(context, "Failed to save", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun handleShare() {
+        if (isBusy) return
+        val cachedUri = lastRedactedUri
+        if (savedRevision == documentRevision && cachedUri != null) {
+            onLaunchShare(cachedUri)
+            return
+        }
+        val revSnapshot = documentRevision
+        val docSnapshot = uiState.document
+        isSharing = true
+        scope.launch {
+            val result = exporter.export(
+                original = bitmap,
+                document = docSnapshot,
+                statusBarHeightPx = capture.statusBarHeightPx
+            )
+            isSharing = false
+            result.onSuccess { exportResult ->
+                savedRevision = revSnapshot
+                lastRedactedUri = exportResult.redactedUri
+                onLaunchShare(exportResult.redactedUri)
+            }.onFailure {
+                Toast.makeText(context, "Failed to save", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .onSizeChanged { containerHeightPx = it.height }
+    ) {
+        // Full-screen edge-to-edge interactive redaction canvas
+        EditorCanvas(
+            bitmap = bitmap,
+            document = uiState.document,
+            selectedId = uiState.selectedId,
+            statusBarHeightPx = capture.statusBarHeightPx,
+            isPreviewSolid = false,
+            onSelectItem = { controller.selectItem(it) },
+            onToggleItem = { controller.toggleItemEnabled(it) },
+            onAddManualItem = { controller.addManualItem(it) },
+            onPreviewBoundsChange = { id, rect -> controller.updateItemBoundsPreview(id, rect) },
+            onCommitBoundsChange = { controller.commitBoundsChange() }
+        )
+
+        // Draggable Samsung One UI-style floating pill capsule (top/bottom magnetic snap)
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .offset { IntOffset(x = 0, y = offsetY.value.roundToInt()) }
+                .graphicsLayer { alpha = if (initializedOffset) 1f else 0f }
+                .systemGestureExclusion()
+                .onSizeChanged { capsuleHeightPx = it.height }
+        ) {
+            OneUiFloatingCapsule(
+                currentOffsetY = { offsetY.value },
+                canUndo = uiState.canUndo && !isBusy,
+                canRedo = uiState.canRedo && !isBusy,
+                isSaving = isSaving,
+                isSharing = isSharing,
+                isBusy = isBusy,
+                onUndo = { controller.undo() },
+                onRedo = { controller.redo() },
+                onSave = { handleSave() },
+                onShare = { handleShare() },
+                onDelete = { if (!isBusy) onClose() },
+                onDragDelta = { deltaY ->
+                    scope.launch {
+                        offsetY.snapTo((offsetY.value + deltaY).coerceIn(topAnchorY, bottomAnchorY))
+                    }
+                },
+                onDragRelease = { lastDeltaY ->
+                    scope.launch {
+                        val midY = (topAnchorY + bottomAnchorY) / 2f
+                        val snapToTop = when {
+                            lastDeltaY < -14f -> true
+                            lastDeltaY > 14f -> false
+                            else -> offsetY.value < midY
+                        }
+                        val targetY = if (snapToTop) topAnchorY else bottomAnchorY
+                        offsetY.animateTo(
+                            targetValue = targetY,
+                            animationSpec = spring(
+                                dampingRatio = 0.78f,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        )
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun OneUiFloatingCapsule(
+    currentOffsetY: () -> Float,
+    canUndo: Boolean,
+    canRedo: Boolean,
+    isSaving: Boolean,
+    isSharing: Boolean,
+    isBusy: Boolean,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onSave: () -> Unit,
+    onShare: () -> Unit,
+    onDelete: () -> Unit,
+    onDragDelta: (Float) -> Unit,
+    onDragRelease: (Float) -> Unit
+) {
+    val capsuleShape = RoundedCornerShape(999.dp)
+
+    Surface(
+        shape = capsuleShape,
+        color = Color(0xEB23252A),
+        shadowElevation = 10.dp,
+        modifier = Modifier
+            .border(
+                width = 0.8.dp,
+                color = Color.White.copy(alpha = 0.14f),
+                shape = capsuleShape
+            )
+            .pointerInput(Unit) {
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(
+                        requireUnconsumed = false,
+                        pass = PointerEventPass.Initial
+                    )
+                    val startRootY = currentOffsetY() + down.position.y
+                    var lastRootY = startRootY
+                    var lastDeltaY = 0f
+                    var dragging = false
+
+                    while (true) {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            if (dragging) {
+                                change.consume()
+                                onDragRelease(lastDeltaY)
+                            }
+                            break
+                        }
+
+                        val curRootY = currentOffsetY() + change.position.y
+                        val totalMove = abs(curRootY - startRootY)
+                        if (!dragging && totalMove > touchSlop) {
+                            dragging = true
+                            lastRootY = curRootY
+                            change.consume()
+                        } else if (dragging) {
+                            val deltaY = curRootY - lastRootY
+                            lastDeltaY = deltaY
+                            lastRootY = curRootY
+                            change.consume()
+                            onDragDelta(deltaY)
+                        }
+                    }
+                }
+            }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            CapsuleIconButton(
+                enabled = canUndo,
+                contentDescription = "Undo",
+                onClick = onUndo
+            ) { tint ->
+                OneUiUndoIcon(tint = tint)
+            }
+
+            CapsuleIconButton(
+                enabled = canRedo,
+                contentDescription = "Redo",
+                onClick = onRedo
+            ) { tint ->
+                OneUiRedoIcon(tint = tint)
+            }
+
+            CapsuleIconButton(
+                enabled = !isBusy,
+                contentDescription = "Save",
+                onClick = onSave
+            ) { tint ->
+                if (isSaving) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = Color.White,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    OneUiSaveIcon(tint = tint)
+                }
+            }
+
+            CapsuleIconButton(
+                enabled = !isBusy,
+                contentDescription = "Share",
+                onClick = onShare
+            ) { tint ->
+                if (isSharing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = Color.White,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    OneUiShareIcon(tint = tint)
+                }
+            }
+
+            CapsuleIconButton(
+                enabled = !isBusy,
+                contentDescription = "Delete",
+                onClick = onDelete
+            ) { tint ->
+                OneUiDeleteIcon(tint = tint)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CapsuleIconButton(
+    enabled: Boolean,
+    contentDescription: String,
+    onClick: () -> Unit,
+    icon: @Composable (Color) -> Unit
+) {
+    val tint = if (enabled) Color.White else Color.White.copy(alpha = 0.34f)
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier
+            .size(46.dp)
+            .semantics { this.contentDescription = contentDescription }
+    ) {
+        icon(tint)
+    }
+}
+
+/**
+ * Unified Samsung One UI thin-stroke icon set (22dp, ~1.9dp rounded stroke).
+ */
+@Composable
+private fun OneUiUndoIcon(tint: Color) {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val path = Path().apply {
+            moveTo(w * 0.36f, h * 0.22f)
+            lineTo(w * 0.16f, h * 0.42f)
+            lineTo(w * 0.36f, h * 0.62f)
+            moveTo(w * 0.18f, h * 0.42f)
+            lineTo(w * 0.62f, h * 0.42f)
+            cubicTo(w * 0.80f, h * 0.42f, w * 0.84f, h * 0.78f, w * 0.60f, h * 0.78f)
+            lineTo(w * 0.44f, h * 0.78f)
+        }
+        drawPath(path = path, color = tint, style = stroke)
+    }
+}
+
+@Composable
+private fun OneUiRedoIcon(tint: Color) {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val path = Path().apply {
+            moveTo(w * 0.64f, h * 0.22f)
+            lineTo(w * 0.84f, h * 0.42f)
+            lineTo(w * 0.64f, h * 0.62f)
+            moveTo(w * 0.82f, h * 0.42f)
+            lineTo(w * 0.38f, h * 0.42f)
+            cubicTo(w * 0.20f, h * 0.42f, w * 0.16f, h * 0.78f, w * 0.40f, h * 0.78f)
+            lineTo(w * 0.56f, h * 0.78f)
+        }
+        drawPath(path = path, color = tint, style = stroke)
+    }
+}
+
+@Composable
+private fun OneUiSaveIcon(tint: Color) {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val path = Path().apply {
+            // Downward arrow
+            moveTo(w * 0.50f, h * 0.16f)
+            lineTo(w * 0.50f, h * 0.62f)
+            moveTo(w * 0.31f, h * 0.44f)
+            lineTo(w * 0.50f, h * 0.63f)
+            lineTo(w * 0.69f, h * 0.44f)
+            // Rounded bottom tray
+            moveTo(w * 0.19f, h * 0.66f)
+            lineTo(w * 0.19f, h * 0.75f)
+            cubicTo(w * 0.19f, h * 0.82f, w * 0.24f, h * 0.84f, w * 0.30f, h * 0.84f)
+            lineTo(w * 0.70f, h * 0.84f)
+            cubicTo(w * 0.76f, h * 0.84f, w * 0.81f, h * 0.82f, w * 0.81f, h * 0.75f)
+            lineTo(w * 0.81f, h * 0.66f)
+        }
+        drawPath(path = path, color = tint, style = stroke)
+    }
+}
+
+@Composable
+private fun OneUiShareIcon(tint: Color) {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        val strokeWidth = 1.9.dp.toPx()
+        val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+        val r = w * 0.115f
+        val left = Offset(w * 0.24f, h * 0.50f)
+        val topRight = Offset(w * 0.74f, h * 0.24f)
+        val bottomRight = Offset(w * 0.74f, h * 0.76f)
+
+        // Connecting lines shortened to node boundaries
+        val topLen = kotlin.math.hypot(topRight.x - left.x, topRight.y - left.y)
+        val topUx = (topRight.x - left.x) / topLen
+        val topUy = (topRight.y - left.y) / topLen
+        drawLine(
+            color = tint,
+            start = Offset(left.x + topUx * r, left.y + topUy * r),
+            end = Offset(topRight.x - topUx * r, topRight.y - topUy * r),
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round
+        )
+
+        val botLen = kotlin.math.hypot(bottomRight.x - left.x, bottomRight.y - left.y)
+        val botUx = (bottomRight.x - left.x) / botLen
+        val botUy = (bottomRight.y - left.y) / botLen
+        drawLine(
+            color = tint,
+            start = Offset(left.x + botUx * r, left.y + botUy * r),
+            end = Offset(bottomRight.x - botUx * r, bottomRight.y - botUy * r),
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round
+        )
+
+        drawCircle(color = tint, radius = r, center = left, style = stroke)
+        drawCircle(color = tint, radius = r, center = topRight, style = stroke)
+        drawCircle(color = tint, radius = r, center = bottomRight, style = stroke)
+    }
+}
+
+@Composable
+private fun OneUiDeleteIcon(tint: Color) {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        val strokeWidth = 1.9.dp.toPx()
+        val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+        // Top lid line + handle
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.18f, h * 0.27f),
+            end = Offset(w * 0.82f, h * 0.27f),
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round
+        )
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(w * 0.39f, h * 0.15f),
+            size = Size(w * 0.22f, h * 0.12f),
+            cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+            style = stroke
+        )
+        // Rounded body
+        val body = Path().apply {
+            moveTo(w * 0.26f, h * 0.28f)
+            lineTo(w * 0.29f, h * 0.77f)
+            cubicTo(w * 0.30f, h * 0.84f, w * 0.34f, h * 0.86f, w * 0.40f, h * 0.86f)
+            lineTo(w * 0.60f, h * 0.86f)
+            cubicTo(w * 0.66f, h * 0.86f, w * 0.70f, h * 0.84f, w * 0.71f, h * 0.77f)
+            lineTo(w * 0.74f, h * 0.28f)
+        }
+        drawPath(path = body, color = tint, style = stroke)
+
+        // Inner vertical ribs
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.43f, h * 0.44f),
+            end = Offset(w * 0.44f, h * 0.72f),
+            strokeWidth = 1.7.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = tint,
+            start = Offset(w * 0.57f, h * 0.44f),
+            end = Offset(w * 0.56f, h * 0.72f),
+            strokeWidth = 1.7.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+@Composable
+private fun EmptyCaptureFallback(
+    onOpenDebug: () -> Unit,
+    onClose: () -> Unit
+) {
+    Scaffold(containerColor = MaterialTheme.colorScheme.background) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("No screenshot available", style = MaterialTheme.typography.titleMedium)
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FilledTonalButton(onClick = onOpenDebug) { Text("View Error Info") }
+                Button(onClick = onClose) { Text("Close") }
+            }
+        }
+    }
+}

@@ -14,6 +14,7 @@ import com.safeshot.app.model.CaptureError
 import com.safeshot.app.model.CaptureResult
 import com.safeshot.app.model.CaptureSource
 import com.safeshot.app.ui.CaptureDebugActivity
+import com.safeshot.app.ui.EditorActivity
 
 class ShareReceiverActivity : Activity() {
 
@@ -77,7 +78,7 @@ class ShareReceiverActivity : Activity() {
         }
 
         startActivity(
-            Intent(this, CaptureDebugActivity::class.java).apply {
+            Intent(this, if (CaptureSessionStore.latestResult.value?.bitmap != null) EditorActivity::class.java else CaptureDebugActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
         )

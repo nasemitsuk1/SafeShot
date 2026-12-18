@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Strict offline privacy: never request INTERNET permission -->
+    <!-- 100% offline privacy guarantee: no INTERNET permission -->
 
     <application
         android:allowBackup="false"
@@ -11,7 +11,6 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.SafeShot">
 
-        <!-- Main setup and permission onboarding screen (declares static shortcuts for OHO+) -->
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
@@ -25,7 +24,7 @@
                 android:resource="@xml/shortcuts" />
         </activity>
 
-        <!-- Entry 1 & 2: zero-flash translucent trigger shell (native Activity + empty taskAffinity) -->
+        <!-- Entry 1 & 2 zero-flicker transparent trigger activity -->
         <activity
             android:name=".capture.CaptureTriggerActivity"
             android:excludeFromRecents="true"
@@ -33,14 +32,14 @@
             android:launchMode="singleInstance"
             android:noHistory="true"
             android:taskAffinity=""
-            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            android:theme="@style/Theme.SafeShot.Trigger">
             <intent-filter>
                 <action android:name="com.safeshot.app.action.QUICK_CAPTURE" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
 
-        <!-- Entry 3: system screenshot / gallery Share receiver (no accessibility required) -->
+        <!-- Entry 3 zero-accessibility share receiver -->
         <activity
             android:name=".capture.ShareReceiverActivity"
             android:excludeFromRecents="true"
@@ -48,7 +47,7 @@
             android:label="@string/share_receiver_label"
             android:noHistory="true"
             android:taskAffinity=""
-            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            android:theme="@style/Theme.SafeShot.Trigger">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -56,13 +55,18 @@
             </intent-filter>
         </activity>
 
-        <!-- Phase 0 minimal debug preview screen (to be replaced by Layer 2 editor) -->
+        <!-- Layer 2: Lean One UI Redaction Editor -->
+        <activity
+            android:name=".ui.EditorActivity"
+            android:exported="false"
+            android:launchMode="singleTop" />
+
+        <!-- Phase 0 Diagnostic / Error Screen -->
         <activity
             android:name=".ui.CaptureDebugActivity"
             android:exported="false"
             android:launchMode="singleTop" />
 
-        <!-- On-demand Accessibility screenshot service -->
         <service
             android:name=".capture.SafeShotAccessibilityService"
             android:exported="false"
@@ -76,7 +80,6 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
-        <!-- Entry 2: Quick Settings Tile -->
         <service
             android:name=".capture.QuickCaptureTileService"
             android:exported="true"
