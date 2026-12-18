@@ -4,7 +4,7 @@ import android.graphics.Bitmap
 import com.safeshot.app.model.RedactionItem
 
 /**
- * Layer 4 预留契约：后续接入 ML Kit Bundled 中文 OCR / 人脸 / 二维码 + 正则规则引擎。
+ * Layer 4 contract: offline on-device privacy detection (ML Kit Bundled OCR / Face / Barcode + regex rules).
  */
 interface PrivacyDetector {
     suspend fun detect(bitmap: Bitmap): List<RedactionItem>
@@ -16,5 +16,5 @@ interface PrivacyDetector {
  */
 object PrivacyDetectorRegistry {
     @Volatile
-    var activeDetector: PrivacyDetector? = null
+    var activeDetector: PrivacyDetector? = MlKitPrivacyDetector()
 }

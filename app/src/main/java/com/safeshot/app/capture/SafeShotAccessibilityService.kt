@@ -60,7 +60,11 @@ class SafeShotAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun requestCapture(source: CaptureSource, delayMs: Long) {
+    fun requestCapture(
+        source: CaptureSource,
+        delayMs: Long,
+        onCaptureFinished: (() -> Unit)? = null
+    ) {
         val requestStart = SystemClock.elapsedRealtime()
 
         val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
@@ -79,7 +83,8 @@ class SafeShotAccessibilityService : AccessibilityService() {
                         title = "Screen Locked",
                         detail = "Unlock your device before triggering SafeShot."
                     )
-                )
+                ),
+                onCaptureFinished = onCaptureFinished
             )
             return
         }
@@ -89,14 +94,15 @@ class SafeShotAccessibilityService : AccessibilityService() {
         val effectiveDelay = maxOf(delayMs, cooldownWait)
 
         mainHandler.postDelayed({
-            performTakeScreenshot(source, effectiveDelay, requestStart)
+            performTakeScreenshot(source, effectiveDelay, requestStart, onCaptureFinished)
         }, effectiveDelay)
     }
 
     private fun performTakeScreenshot(
         source: CaptureSource,
         appliedDelayMs: Long,
-        requestStart: Long
+        requestStart: Long,
+        onCaptureFinished: (() -> Unit)?
     ) {
         lastCaptureTimestamp = SystemClock.elapsedRealtime()
         val statusBarPx = queryStatusBarHeightPx()
@@ -133,7 +139,8 @@ class SafeShotAccessibilityService : AccessibilityService() {
                                     title = "Bitmap Conversion Failed",
                                     detail = "Failed to copy HardwareBuffer into a software Bitmap. Please try again."
                                 )
-                            )
+                            ),
+                            onCaptureFinished = onCaptureFinished
                         )
                         return
                     }
@@ -153,7 +160,8 @@ class SafeShotAccessibilityService : AccessibilityService() {
                             appliedDelayMs = appliedDelayMs,
                             statusBarHeightPx = statusBarPx,
                             warningMessage = warning
-                        )
+                        ),
+                        onCaptureFinished = onCaptureFinished
                     )
                 }
 
@@ -169,14 +177,18 @@ class SafeShotAccessibilityService : AccessibilityService() {
                             appliedDelayMs = appliedDelayMs,
                             statusBarHeightPx = statusBarPx,
                             error = error
-                        )
+                        ),
+                        onCaptureFinished = onCaptureFinished
                     )
                 }
             }
         )
     }
 
-    private fun deliverResult(result: CaptureResult) {
+    private fun deliverResult(
+        result: CaptureResult,
+        onCaptureFinished: (() -> Unit)? = null
+    ) {
         CaptureSessionStore.update(result)
         val target = if (result.bitmap != null && result.error == null) EditorActivity::class.java else CaptureDebugActivity::class.java
         val intent = Intent(this, target).apply {
@@ -188,6 +200,7 @@ class SafeShotAccessibilityService : AccessibilityService() {
         }
         val options = ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle()
         startActivity(intent, options)
+        onCaptureFinished?.invoke()
     }
 
     private fun queryStatusBarHeightPx(): Int {
