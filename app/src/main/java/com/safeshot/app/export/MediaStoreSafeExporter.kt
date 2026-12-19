@@ -18,9 +18,12 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Offline Android 10+ (API 30+) Scoped Storage dual-version exporter.
- * - Original PNG -> DCIM/Screenshots
- * - Flattened redacted PNG (zero EXIF/GPS metadata, sharp #000000 bars) -> Pictures/SafeShot
+ * Offline Android 10+ (API 30+) Scoped Storage exporter.
+ * - Dual-save mode (saveOriginal = true):
+ *   - If any redaction block is active -> saves original to DCIM/Screenshots AND redacted to Pictures/SafeShot.
+ *   - If no redaction block is active -> saves only 1 clean copy to DCIM/Screenshots (avoids duplicate files).
+ * - Redacted-only mode (saveOriginal = false):
+ *   - Saves 1 flattened copy to Pictures/SafeShot.
  */
 class MediaStoreSafeExporter(
     private val context: Context
@@ -35,6 +38,7 @@ class MediaStoreSafeExporter(
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val originalName = "SafeShot_orig_$timestamp.png"
         val redactedName = "SafeShot_$timestamp.png"
+        val hasActiveRedactions = document.items.any { it.isEnabled }
 
         var redactedBitmap: Bitmap? = null
         try {
@@ -43,6 +47,18 @@ class MediaStoreSafeExporter(
                 document = document,
                 statusBarHeightPx = statusBarHeightPx
             )
+
+            // Dual-save mode with zero active redactions: avoid writing two identical copies.
+            if (saveOriginal && !hasActiveRedactions) {
+                val singleUri = savePngToGallery(
+                    bitmap = redactedBitmap,
+                    displayName = originalName,
+                    relativePath = "${Environment.DIRECTORY_DCIM}/Screenshots"
+                )
+                return@withContext Result.success(
+                    ExportResult(originalUri = singleUri, redactedUri = singleUri)
+                )
+            }
 
             val originalUri = if (saveOriginal) {
                 savePngToGallery(
