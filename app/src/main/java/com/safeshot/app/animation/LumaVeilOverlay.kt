@@ -8,7 +8,6 @@ import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -25,15 +24,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
-import com.safeshot.app.capture.CaptureSettingsStore
-import kotlin.random.Random
 
 /**
  * Full-screen Compose wrapper around LumaVeilGlRenderer:
- * - Holds a zero-latency frozen raw screenshot frame until OpenGL ES 3.0 swaps its very first frame
- *   (preventing any 1-frame SurfaceTexture black flash).
+ * - Uses the session-synced `useDarkVeil` resolved once by EditorActivity so all 4 visual layers
+ *   (transition veil, redaction mist, corner brackets, floating capsule) always match.
+ * - Holds a zero-latency frozen raw screenshot frame until OpenGL ES 3.0 swaps its very first frame.
  * - Smoothly dissolves over 85ms once apparition reaches 1.0 onto the underlying live EditorCanvas,
  *   then tears down the EGL context so idle editing consumes 0% GPU.
  */
@@ -41,23 +38,12 @@ import kotlin.random.Random
 fun LumaVeilOverlay(
     rawBitmap: Bitmap,
     targetBitmap: Bitmap?,
-    themeMode: LumaVeilThemeMode,
+    useDarkVeil: Boolean,
     totalDurationMs: Long,
     onBottomBarCue: () -> Unit,
     onFinished: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
-    val systemDark = isSystemInDarkTheme()
-    val useDarkVeil = remember(rawBitmap, themeMode, systemDark) {
-        when (themeMode) {
-            LumaVeilThemeMode.SYSTEM -> systemDark
-            LumaVeilThemeMode.DARK -> true
-            LumaVeilThemeMode.LIGHT -> false
-            LumaVeilThemeMode.ALTERNATE -> CaptureSettingsStore.consumeNextAlternatingDark(context)
-            LumaVeilThemeMode.RANDOM -> Random.nextBoolean()
-        }
-    }
     val preset = remember(useDarkVeil) {
         if (useDarkVeil) LumaVeilPreset.DARK else LumaVeilPreset.LIGHT
     }
@@ -109,7 +95,7 @@ fun LumaVeilOverlay(
         modifier = modifier
             .fillMaxSize()
             .graphicsLayer { alpha = overlayAlpha.value }
-            // Absorb stray touches while the 1.0s veil transition is actively playing
+            // Absorb stray touches while the veil transition is actively playing
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {

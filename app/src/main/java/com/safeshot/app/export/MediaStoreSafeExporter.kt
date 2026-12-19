@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import com.safeshot.app.animation.RedactionExportStyle
 import com.safeshot.app.editor.RedactionPreviewRenderer
 import com.safeshot.app.model.EditorDocument
 import kotlinx.coroutines.Dispatchers
@@ -33,7 +34,9 @@ class MediaStoreSafeExporter(
         original: Bitmap,
         document: EditorDocument,
         statusBarHeightPx: Int,
-        saveOriginal: Boolean
+        saveOriginal: Boolean,
+        exportStyle: RedactionExportStyle,
+        isDarkTheme: Boolean
     ): Result<ExportResult> = withContext(Dispatchers.IO) {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val originalName = "SafeShot_orig_$timestamp.png"
@@ -45,7 +48,9 @@ class MediaStoreSafeExporter(
             redactedBitmap = RedactionPreviewRenderer.renderFlattenedBitmap(
                 original = original,
                 document = document,
-                statusBarHeightPx = statusBarHeightPx
+                statusBarHeightPx = statusBarHeightPx,
+                exportStyle = exportStyle,
+                isDarkTheme = isDarkTheme
             )
 
             // Dual-save mode with zero active redactions: avoid writing two identical copies.

@@ -4,11 +4,15 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
+import com.safeshot.app.editor.RedactionPreviewRenderer
 import com.safeshot.app.model.EditorDocument
+import kotlin.math.min
 
 /**
  * Renders an exact pixel-matched snapshot of EditorCanvas's initial resting state
+ * (synced Light/Dark frosted mist blocks + minimalist L-shaped viewfinder corner brackets)
  * so LumaVeil's Phase 2 Apparition reveal converges 1:1 onto the live interactive canvas.
  */
 object EditorTransitionBitmapBuilder {
@@ -17,7 +21,8 @@ object EditorTransitionBitmapBuilder {
         original: Bitmap,
         document: EditorDocument,
         statusBarHeightPx: Int,
-        density: Float
+        density: Float,
+        isDarkTheme: Boolean = false
     ): Bitmap {
         val imgW = original.width
         val imgH = original.height
@@ -50,65 +55,113 @@ object EditorTransitionBitmapBuilder {
         }
 
         val selectedId = document.items.firstOrNull { it.isEnabled }?.id
-        val dashActive = DashPathEffect(floatArrayOf(16f, 10f), 0f)
         val dashCancelled = DashPathEffect(floatArrayOf(12f, 9f), 0f)
-
-        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        val outerStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        val innerStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        val handleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-
-        val handleOffsetPx = 4f * density
-        val handleRadiusPx = 5.5f * density
+        val scale = (imgW / 360f).coerceIn(1.5f, 4.5f)
 
         for (item in document.items) {
             val r = RectF(item.bounds)
             if (!item.isEnabled) {
-                fillPaint.color = 0x246B7280
-                canvas.drawRoundRect(r, 6f, 6f, fillPaint)
-
-                outerStrokePaint.color = 0xB8111827.toInt()
-                outerStrokePaint.strokeWidth = 3.0f * density
-                outerStrokePaint.pathEffect = dashCancelled
-                canvas.drawRoundRect(r, 6f, 6f, outerStrokePaint)
-
-                innerStrokePaint.color = 0xE6E5E7EB.toInt()
-                innerStrokePaint.strokeWidth = 1.7f * density
-                innerStrokePaint.pathEffect = dashCancelled
-                canvas.drawRoundRect(r, 6f, 6f, innerStrokePaint)
+                val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = 1.6f * scale
+                    pathEffect = dashCancelled
+                    color = if (isDarkTheme) 0x80E5E7EB.toInt() else 0x8064748B.toInt()
+                }
+                val cr = 6f * scale
+                canvas.drawRoundRect(r, cr, cr, strokePaint)
                 continue
             }
 
-            val isSelected = item.id == selectedId
-            fillPaint.color = if (isSelected) 0x29FF3B30 else 0x1FFF3B30
-            canvas.drawRoundRect(r, 6f, 6f, fillPaint)
+            // 1. Static LumaVeil mist fill (matches RedactionMistOverlay Phase 1 resting look)
+            RedactionPreviewRenderer.drawStaticMistBox(
+                canvas = canvas,
+                rect = r,
+                isDarkTheme = isDarkTheme,
+                density = scale,
+                seed = item.id.hashCode()
+            )
 
-            outerStrokePaint.color = 0xFFFFFFFF.toInt()
-            outerStrokePaint.strokeWidth = (if (isSelected) 3.2f else 2.6f) * density
-            outerStrokePaint.pathEffect = dashActive
-            canvas.drawRoundRect(r, 6f, 6f, outerStrokePaint)
-
-            innerStrokePaint.color = 0xFFFF3B30.toInt()
-            innerStrokePaint.strokeWidth = (if (isSelected) 2.0f else 1.5f) * density
-            innerStrokePaint.pathEffect = dashActive
-            canvas.drawRoundRect(r, 6f, 6f, innerStrokePaint)
-
-            if (isSelected) {
-                val corners = arrayOf(
-                    r.left - handleOffsetPx to r.top - handleOffsetPx,
-                    r.right + handleOffsetPx to r.top - handleOffsetPx,
-                    r.left - handleOffsetPx to r.bottom + handleOffsetPx,
-                    r.right + handleOffsetPx to r.bottom + handleOffsetPx
-                )
-                for ((cx, cy) in corners) {
-                    handleFillPaint.color = 0xFFFFFFFF.toInt()
-                    canvas.drawCircle(cx, cy, handleRadiusPx + 1.8f * density, handleFillPaint)
-                    handleFillPaint.color = 0xFFFF3B30.toInt()
-                    canvas.drawCircle(cx, cy, handleRadiusPx, handleFillPaint)
-                }
-            }
+            // 2. Minimalist rounded L-shaped viewfinder corner brackets
+            drawCornerBrackets(
+                canvas = canvas,
+                rect = r,
+                isSelected = item.id == selectedId,
+                isDarkTheme = isDarkTheme,
+                density = scale
+            )
         }
 
         return out
+    }
+
+    private fun drawCornerBrackets(
+        canvas: Canvas,
+        rect: RectF,
+        isSelected: Boolean,
+        isDarkTheme: Boolean,
+        density: Float
+    ) {
+        val outset = (if (isSelected) 4.0f else 3.0f) * density
+        val left = rect.left - outset
+        val top = rect.top - outset
+        val right = rect.right + outset
+        val bottom = rect.bottom + outset
+
+        val armLen = (min(rect.width(), rect.height()) * 0.26f)
+            .coerceIn(9f * density, 16f * density)
+        val cornerR = (4.0f * density).coerceAtMost(armLen * 0.45f)
+        val strokeW = (if (isSelected) 2.7f else 2.2f) * density
+
+        val bracketPath = Path().apply {
+            // Top-Left
+            moveTo(left, top + armLen)
+            lineTo(left, top + cornerR)
+            quadTo(left, top, left + cornerR, top)
+            lineTo(left + armLen, top)
+
+            // Top-Right
+            moveTo(right - armLen, top)
+            lineTo(right - cornerR, top)
+            quadTo(right, top, right, top + cornerR)
+            lineTo(right, top + armLen)
+
+            // Bottom-Left
+            moveTo(left, bottom - armLen)
+            lineTo(left, bottom - cornerR)
+            quadTo(left, bottom, left + cornerR, bottom)
+            lineTo(left + armLen, bottom)
+
+            // Bottom-Right
+            moveTo(right - armLen, bottom)
+            lineTo(right - cornerR, bottom)
+            quadTo(right, bottom, right, bottom - cornerR)
+            lineTo(right, bottom - armLen)
+        }
+
+        // Soft contrast drop shadow so white brackets pop cleanly even on pure white cards
+        val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = strokeW + 2.0f * density
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = if (isDarkTheme) 0x8C000000.toInt() else 0x420F172A
+        }
+        canvas.save()
+        canvas.translate(0f, 0.9f * density)
+        canvas.drawPath(bracketPath, shadowPaint)
+        canvas.restore()
+
+        val mainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = strokeW
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = when {
+                isSelected -> 0xFFFFFFFF.toInt()
+                isDarkTheme -> 0xE8F1F5F9.toInt()
+                else -> 0xF7FFFFFF.toInt()
+            }
+        }
+        canvas.drawPath(bracketPath, mainPaint)
     }
 }

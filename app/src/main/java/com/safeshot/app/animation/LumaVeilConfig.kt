@@ -14,6 +14,17 @@ enum class LumaVeilThemeMode(val storageKey: String, val displayName: String) {
     }
 }
 
+enum class RedactionExportStyle(val storageKey: String, val displayName: String) {
+    MATCH_LUMAVEIL("match_lumaveil", "Match LumaVeil"),
+    CLASSIC_BLACK("classic_black", "Classic Black");
+
+    companion object {
+        fun fromKey(key: String?): RedactionExportStyle {
+            return entries.firstOrNull { it.storageKey == key } ?: MATCH_LUMAVEIL
+        }
+    }
+}
+
 /**
  * Exact deobfuscated theme preset parameters from Gemini LumaVeil (GLi Light / HLi Dark).
  */

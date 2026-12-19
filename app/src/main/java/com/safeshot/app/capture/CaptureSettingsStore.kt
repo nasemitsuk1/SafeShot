@@ -2,6 +2,7 @@ package com.safeshot.app.capture
 
 import android.content.Context
 import com.safeshot.app.animation.LumaVeilThemeMode
+import com.safeshot.app.animation.RedactionExportStyle
 
 object CaptureSettingsStore {
     private const val PREF_NAME = "safeshot_capture_prefs"
@@ -9,6 +10,7 @@ object CaptureSettingsStore {
     private const val KEY_TILE_DELAY_MS = "tile_delay_ms"
     private const val KEY_AUTO_CROP_STATUS_BAR = "auto_crop_status_bar"
     private const val KEY_SAVE_ORIGINAL_ENABLED = "save_original_enabled"
+    private const val KEY_REDACTION_EXPORT_STYLE = "redaction_export_style"
     private const val KEY_ANIMATION_ENABLED = "luma_veil_enabled"
     private const val KEY_ANIMATION_DURATION_MS = "luma_veil_duration_ms"
     private const val KEY_ANIMATION_THEME_MODE = "luma_veil_theme_mode"
@@ -104,6 +106,19 @@ object CaptureSettingsStore {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_SAVE_ORIGINAL_ENABLED, enabled)
+            .apply()
+    }
+
+    fun getRedactionExportStyle(context: Context): RedactionExportStyle {
+        val raw = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_REDACTION_EXPORT_STYLE, RedactionExportStyle.MATCH_LUMAVEIL.storageKey)
+        return RedactionExportStyle.fromKey(raw)
+    }
+
+    fun setRedactionExportStyle(context: Context, style: RedactionExportStyle) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_REDACTION_EXPORT_STYLE, style.storageKey)
             .apply()
     }
 

@@ -40,9 +40,13 @@ uniform vec2 u_lumaCenterGradient;
 float centerLumaFieldBlur(vec2 photoUv) {
   vec2 d = (photoUv - 0.5) * 2.0;
   float aspect = max(0.05, u_photoAspect);
-  if (aspect > 1.0) d.x *= aspect; else d.y /= aspect;
+  // Keep gentle circularity on near-square/landscape frames while preventing tall portrait screens
+  // (e.g. 1440x3120, aspect ~0.46) from squashing the center dome into the middle third.
+  float mildAspect = clamp(aspect, 0.78, 1.28);
+  if (mildAspect > 1.0) d.x *= mildAspect; else d.y /= mildAspect;
+  float maxCorner = length(vec2(mildAspect > 1.0 ? mildAspect : 1.0, mildAspect > 1.0 ? 1.0 : (1.0 / mildAspect)));
   float radius = max(0.2, u_lumaCenterGradient.y);
-  float r = length(d) / (radius * 1.41421356);
+  float r = length(d) / (radius * maxCorner);
   return 1.0 - smoothstep(0.0, 1.0, r);
 }
 

@@ -57,6 +57,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.safeshot.app.animation.AnimationSandboxGenerator
 import com.safeshot.app.animation.LumaVeilThemeMode
+import com.safeshot.app.animation.RedactionExportStyle
 import com.safeshot.app.capture.CaptureSessionStore
 import com.safeshot.app.capture.CaptureSettingsStore
 import com.safeshot.app.capture.SafeShotAccessibilityService
@@ -165,6 +166,7 @@ private fun MainSetupScreen(
     var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var tileDelay by remember { mutableFloatStateOf(CaptureSettingsStore.getTileDelayMs(context).toFloat()) }
     var saveOriginal by remember { mutableStateOf(CaptureSettingsStore.getSaveOriginalEnabled(context)) }
+    var exportStyle by remember { mutableStateOf(CaptureSettingsStore.getRedactionExportStyle(context)) }
     var autoCropStatusBar by remember { mutableStateOf(CaptureSettingsStore.getAutoCropStatusBar(context)) }
     var animEnabled by remember { mutableStateOf(CaptureSettingsStore.getAnimationEnabled(context)) }
     var animDurationMs by remember { mutableFloatStateOf(CaptureSettingsStore.getAnimationDurationMs(context).toFloat()) }
@@ -331,7 +333,7 @@ private fun MainSetupScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("LumaVeil Transition Effect", fontWeight = FontWeight.SemiBold)
                             Text(
-                                text = "Particle wave + Apparition contour reveal",
+                                text = "Syncs transition veil, redaction mist, brackets & toolbar",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -408,6 +410,43 @@ private fun MainSetupScreen(
             ) {
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Capture & Export", fontWeight = FontWeight.SemiBold)
+
+                    // Exported Redaction Style (Match LumaVeil default vs Classic Black)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Exported Redaction Style",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = when (exportStyle) {
+                                RedactionExportStyle.MATCH_LUMAVEIL ->
+                                    "Irreversible static frosted mist synced to the session Light/Dark theme."
+                                RedactionExportStyle.CLASSIC_BLACK ->
+                                    "Irreversible sharp-corner pure black (#000000) bars."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            RedactionExportStyle.entries.forEach { style ->
+                                FilterChip(
+                                    selected = exportStyle == style,
+                                    onClick = {
+                                        exportStyle = style
+                                        CaptureSettingsStore.setRedactionExportStyle(context, style)
+                                    },
+                                    label = { Text(style.displayName) }
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),

@@ -505,7 +505,7 @@ class LumaVeilGlRenderer(
         prog.setFloat("u_blurRadius", blurRadius)
         prog.setFloat("u_lumaGain", 1.0f)
         prog.setFloat("u_photoAspect", photoAspect)
-        prog.setVec2("u_lumaCenterGradient", 0.18f, 1.0f)
+        prog.setVec2("u_lumaCenterGradient", 0.54f, 1.0f)
         GLES30.glViewport(0, 0, fboA.width, fboA.height)
 
         var inputTex = targetPhotoTex

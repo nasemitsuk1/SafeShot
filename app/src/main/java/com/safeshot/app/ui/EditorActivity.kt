@@ -18,6 +18,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -78,6 +79,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.safeshot.app.animation.EditorTransitionBitmapBuilder
 import com.safeshot.app.animation.LumaVeilOverlay
+import com.safeshot.app.animation.LumaVeilThemeMode
 import com.safeshot.app.capture.CaptureSessionStore
 import com.safeshot.app.capture.CaptureSettingsStore
 import com.safeshot.app.detection.PrivacyDetectorRegistry
@@ -94,6 +96,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.random.Random
 
 class EditorActivity : ComponentActivity() {
 
@@ -175,6 +178,7 @@ private fun EditorScreen(
     val context = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val systemDark = isSystemInDarkTheme()
     val bitmap = capture.bitmap ?: return
 
     val exporter = remember(context) { MediaStoreSafeExporter(context.applicationContext) }
@@ -195,7 +199,7 @@ private fun EditorScreen(
 
     val uiState by controller.uiState.collectAsState()
 
-    // LumaVeil transition settings & replay state
+    // LumaVeil transition settings & hoisted 4-layer session Light/Dark theme
     val animEnabled = remember(capture.capturedAtMillis) {
         CaptureSettingsStore.getAnimationEnabled(context)
     }
@@ -205,8 +209,24 @@ private fun EditorScreen(
     val animThemeMode = remember(capture.capturedAtMillis) {
         CaptureSettingsStore.getAnimationThemeMode(context)
     }
+    val exportStyle = remember(capture.capturedAtMillis) {
+        CaptureSettingsStore.getRedactionExportStyle(context)
+    }
 
     var replayGeneration by remember(capture.capturedAtMillis) { mutableIntStateOf(0) }
+
+    // Resolved ONCE per capture/replay so all 4 layers (transition veil, mist boxes, L-brackets,
+    // bottom capsule) + exported PNG stay 100% synchronized even in Alternate / Random modes.
+    val sessionIsDark = remember(capture.capturedAtMillis, replayGeneration, animThemeMode, systemDark) {
+        when (animThemeMode) {
+            LumaVeilThemeMode.SYSTEM -> systemDark
+            LumaVeilThemeMode.DARK -> true
+            LumaVeilThemeMode.LIGHT -> false
+            LumaVeilThemeMode.ALTERNATE -> CaptureSettingsStore.consumeNextAlternatingDark(context)
+            LumaVeilThemeMode.RANDOM -> Random.nextBoolean()
+        }
+    }
+
     var isPlayingVeil by remember(capture.capturedAtMillis) { mutableStateOf(animEnabled) }
     var targetPreviewBitmap by remember(capture.capturedAtMillis) { mutableStateOf<Bitmap?>(null) }
     val capsuleEntrance = remember(capture.capturedAtMillis) {
@@ -214,7 +234,7 @@ private fun EditorScreen(
     }
 
     // Concurrent privacy detection + transition target bitmap preparation during Phase 1 wave
-    LaunchedEffect(capture.capturedAtMillis, replayGeneration) {
+    LaunchedEffect(capture.capturedAtMillis, replayGeneration, sessionIsDark) {
         val densityScalar = density.density
         val preparedBitmap = withContext(Dispatchers.Default) {
             var activeDoc = if (replayGeneration == 0) initialBaseDocument else controller.uiState.value.document
@@ -235,7 +255,8 @@ private fun EditorScreen(
                 original = bitmap,
                 document = activeDoc,
                 statusBarHeightPx = capture.statusBarHeightPx,
-                density = densityScalar
+                density = densityScalar,
+                isDarkTheme = sessionIsDark
             )
         }
         targetPreviewBitmap = preparedBitmap
@@ -332,7 +353,9 @@ private fun EditorScreen(
                 original = bitmap,
                 document = docSnapshot,
                 statusBarHeightPx = capture.statusBarHeightPx,
-                saveOriginal = CaptureSettingsStore.getSaveOriginalEnabled(context)
+                saveOriginal = CaptureSettingsStore.getSaveOriginalEnabled(context),
+                exportStyle = exportStyle,
+                isDarkTheme = sessionIsDark
             )
             isSaving = false
             result.onSuccess { exportResult ->
@@ -361,7 +384,9 @@ private fun EditorScreen(
                 original = bitmap,
                 document = docSnapshot,
                 statusBarHeightPx = capture.statusBarHeightPx,
-                saveOriginal = CaptureSettingsStore.getSaveOriginalEnabled(context)
+                saveOriginal = CaptureSettingsStore.getSaveOriginalEnabled(context),
+                exportStyle = exportStyle,
+                isDarkTheme = sessionIsDark
             )
             isSharing = false
             result.onSuccess { exportResult ->
@@ -380,13 +405,15 @@ private fun EditorScreen(
             .background(Color.Black)
             .onSizeChanged { containerHeightPx = it.height }
     ) {
-        // Full-screen edge-to-edge interactive redaction canvas
+        // Full-screen edge-to-edge interactive redaction canvas (synced mist + L-brackets)
         EditorCanvas(
             bitmap = bitmap,
             document = uiState.document,
             selectedId = uiState.selectedId,
             statusBarHeightPx = capture.statusBarHeightPx,
             isPreviewSolid = false,
+            isDarkTheme = sessionIsDark,
+            isVeilPlaying = isPlayingVeil,
             onSelectItem = { controller.selectItem(it) },
             onToggleItem = { controller.toggleItemEnabled(it) },
             onAddManualItem = { controller.addManualItem(it) },
@@ -400,7 +427,7 @@ private fun EditorScreen(
                 LumaVeilOverlay(
                     rawBitmap = bitmap,
                     targetBitmap = targetPreviewBitmap,
-                    themeMode = animThemeMode,
+                    useDarkVeil = sessionIsDark,
                     totalDurationMs = animDurationMs,
                     onBottomBarCue = { triggerCapsuleSpringEntrance() },
                     onFinished = {
@@ -413,29 +440,32 @@ private fun EditorScreen(
             }
         }
 
-        // Sandbox-only quick replay pill so transition speed/feel can be re-triggered in 1 tap
+        // Sandbox-only quick replay pill (synced to session Light/Dark theme)
         if (capture.source == CaptureSource.ANIMATION_SANDBOX && !isPlayingVeil) {
             val secsLabel = String.format(Locale.US, "%.2fs", animDurationMs / 1000f)
+            val replayBg = if (sessionIsDark) Color(0xD923252A) else Color(0xF0F7F8FA)
+            val replayBorder = if (sessionIsDark) Color.White.copy(alpha = 0.16f) else Color(0x1F0F172A)
+            val replayText = if (sessionIsDark) Color.White else Color(0xFF181A1F)
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(top = with(density) { (topAnchorY).toDp() }, end = 16.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xD923252A))
-                    .border(0.8.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                    .background(replayBg)
+                    .border(0.8.dp, replayBorder, RoundedCornerShape(999.dp))
                     .clickable { triggerSandboxReplay() }
                     .padding(horizontal = 14.dp, vertical = 8.dp)
             ) {
                 Text(
                     text = "↻ Replay ($secsLabel)",
-                    color = Color.White,
+                    color = replayText,
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold
                 )
             }
         }
 
-        // Draggable Samsung One UI-style floating pill capsule (springs up as Apparition reveals)
+        // Draggable Samsung One UI-style floating pill capsule (synced Light/Dark theme)
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -452,6 +482,7 @@ private fun EditorScreen(
         ) {
             OneUiFloatingCapsule(
                 currentOffsetY = { offsetY.value },
+                isDarkTheme = sessionIsDark,
                 canUndo = uiState.canUndo && !isBusy && !isPlayingVeil,
                 canRedo = uiState.canRedo && !isBusy && !isPlayingVeil,
                 isSaving = isSaving,
@@ -499,6 +530,7 @@ private fun EditorScreen(
 @Composable
 private fun OneUiFloatingCapsule(
     currentOffsetY: () -> Float,
+    isDarkTheme: Boolean,
     canUndo: Boolean,
     canRedo: Boolean,
     isSaving: Boolean,
@@ -513,15 +545,18 @@ private fun OneUiFloatingCapsule(
     onDragRelease: (totalDragY: Float, lastDeltaY: Float) -> Unit
 ) {
     val capsuleShape = RoundedCornerShape(999.dp)
+    val surfaceColor = if (isDarkTheme) Color(0xEB23252A) else Color(0xF0F7F8FA)
+    val borderColor = if (isDarkTheme) Color.White.copy(alpha = 0.14f) else Color(0x1F0F172A)
+    val iconBaseColor = if (isDarkTheme) Color.White else Color(0xFF181A1F)
 
     Surface(
         shape = capsuleShape,
-        color = Color(0xEB23252A),
+        color = surfaceColor,
         shadowElevation = 10.dp,
         modifier = Modifier
             .border(
                 width = 0.8.dp,
-                color = Color.White.copy(alpha = 0.14f),
+                color = borderColor,
                 shape = capsuleShape
             )
             .pointerInput(Unit) {
@@ -571,6 +606,7 @@ private fun OneUiFloatingCapsule(
         ) {
             CapsuleIconButton(
                 enabled = canUndo,
+                baseColor = iconBaseColor,
                 contentDescription = "Undo",
                 onClick = onUndo
             ) { tint ->
@@ -579,6 +615,7 @@ private fun OneUiFloatingCapsule(
 
             CapsuleIconButton(
                 enabled = canRedo,
+                baseColor = iconBaseColor,
                 contentDescription = "Redo",
                 onClick = onRedo
             ) { tint ->
@@ -587,13 +624,14 @@ private fun OneUiFloatingCapsule(
 
             CapsuleIconButton(
                 enabled = !isBusy,
+                baseColor = iconBaseColor,
                 contentDescription = "Save",
                 onClick = onSave
             ) { tint ->
                 if (isSaving) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
-                        color = Color.White,
+                        color = iconBaseColor,
                         strokeWidth = 2.dp
                     )
                 } else {
@@ -603,13 +641,14 @@ private fun OneUiFloatingCapsule(
 
             CapsuleIconButton(
                 enabled = !isBusy,
+                baseColor = iconBaseColor,
                 contentDescription = "Share",
                 onClick = onShare
             ) { tint ->
                 if (isSharing) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
-                        color = Color.White,
+                        color = iconBaseColor,
                         strokeWidth = 2.dp
                     )
                 } else {
@@ -619,6 +658,7 @@ private fun OneUiFloatingCapsule(
 
             CapsuleIconButton(
                 enabled = !isBusy,
+                baseColor = iconBaseColor,
                 contentDescription = "Delete",
                 onClick = onDelete
             ) { tint ->
@@ -631,11 +671,12 @@ private fun OneUiFloatingCapsule(
 @Composable
 private fun CapsuleIconButton(
     enabled: Boolean,
+    baseColor: Color,
     contentDescription: String,
     onClick: () -> Unit,
     icon: @Composable (Color) -> Unit
 ) {
-    val tint = if (enabled) Color.White else Color.White.copy(alpha = 0.34f)
+    val tint = if (enabled) baseColor else baseColor.copy(alpha = 0.32f)
     IconButton(
         onClick = onClick,
         enabled = enabled,
@@ -695,13 +736,11 @@ private fun OneUiSaveIcon(tint: Color) {
         val h = size.height
         val stroke = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
         val path = Path().apply {
-            // Downward arrow
             moveTo(w * 0.50f, h * 0.16f)
             lineTo(w * 0.50f, h * 0.62f)
             moveTo(w * 0.31f, h * 0.44f)
             lineTo(w * 0.50f, h * 0.63f)
             lineTo(w * 0.69f, h * 0.44f)
-            // Rounded bottom tray
             moveTo(w * 0.19f, h * 0.66f)
             lineTo(w * 0.19f, h * 0.75f)
             cubicTo(w * 0.19f, h * 0.82f, w * 0.24f, h * 0.84f, w * 0.30f, h * 0.84f)
@@ -726,7 +765,6 @@ private fun OneUiShareIcon(tint: Color) {
         val topRight = Offset(w * 0.74f, h * 0.24f)
         val bottomRight = Offset(w * 0.74f, h * 0.76f)
 
-        // Connecting lines shortened to node boundaries
         val topLen = kotlin.math.hypot(topRight.x - left.x, topRight.y - left.y)
         val topUx = (topRight.x - left.x) / topLen
         val topUy = (topRight.y - left.y) / topLen
@@ -763,7 +801,6 @@ private fun OneUiDeleteIcon(tint: Color) {
         val strokeWidth = 1.9.dp.toPx()
         val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
-        // Top lid line + handle
         drawLine(
             color = tint,
             start = Offset(w * 0.18f, h * 0.27f),
@@ -778,7 +815,6 @@ private fun OneUiDeleteIcon(tint: Color) {
             cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
             style = stroke
         )
-        // Rounded body
         val body = Path().apply {
             moveTo(w * 0.26f, h * 0.28f)
             lineTo(w * 0.29f, h * 0.77f)
@@ -789,7 +825,6 @@ private fun OneUiDeleteIcon(tint: Color) {
         }
         drawPath(path = body, color = tint, style = stroke)
 
-        // Inner vertical ribs
         drawLine(
             color = tint,
             start = Offset(w * 0.43f, h * 0.44f),
@@ -821,11 +856,24 @@ private fun EmptyCaptureFallback(
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("No screenshot available", style = MaterialTheme.typography.titleMedium)
-            Spacer(modifier = Modifier.height(14.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                FilledTonalButton(onClick = onOpenDebug) { Text("View Error Info") }
-                Button(onClick = onClose) { Text("Close") }
+            Text(
+                text = "No Screenshot Ready",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "Trigger SafeShot via Side + Volume Up, Quick Settings Tile, or System Share.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(18.dp))
+            Button(onClick = onOpenDebug, shape = RoundedCornerShape(999.dp)) {
+                Text("Open Capture Debug")
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            FilledTonalButton(onClick = onClose, shape = RoundedCornerShape(999.dp)) {
+                Text("Close")
             }
         }
     }
