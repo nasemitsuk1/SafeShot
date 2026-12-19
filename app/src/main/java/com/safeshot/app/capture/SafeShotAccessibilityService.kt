@@ -1,5 +1,6 @@
 package com.safeshot.app.capture
 
+import android.accessibilityservice.AccessibilityButtonController
 import android.accessibilityservice.AccessibilityService
 import android.app.ActivityOptions
 import android.app.KeyguardManager
@@ -28,11 +29,37 @@ class SafeShotAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastCaptureTimestamp = 0L
+    private var accessibilityButtonCallback: AccessibilityButtonController.AccessibilityButtonCallback? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         _isRunning.value = true
+        registerAccessibilityShortcutCallback()
+    }
+
+    private fun registerAccessibilityShortcutCallback() {
+        unregisterAccessibilityShortcutCallback()
+        val callback = object : AccessibilityButtonController.AccessibilityButtonCallback() {
+            override fun onClicked(controller: AccessibilityButtonController) {
+                requestCapture(
+                    source = CaptureSource.OHO_SHORTCUT,
+                    delayMs = 0L
+                )
+            }
+        }
+        accessibilityButtonCallback = callback
+        accessibilityButtonController.registerAccessibilityButtonCallback(callback)
+    }
+
+    private fun unregisterAccessibilityShortcutCallback() {
+        val existing = accessibilityButtonCallback ?: return
+        try {
+            accessibilityButtonController.unregisterAccessibilityButtonCallback(existing)
+        } catch (_: Throwable) {
+            // Ignore if controller is already torn down.
+        }
+        accessibilityButtonCallback = null
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -44,6 +71,7 @@ class SafeShotAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        unregisterAccessibilityShortcutCallback()
         if (instance === this) {
             instance = null
         }
@@ -52,6 +80,7 @@ class SafeShotAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        unregisterAccessibilityShortcutCallback()
         if (instance === this) {
             instance = null
         }
