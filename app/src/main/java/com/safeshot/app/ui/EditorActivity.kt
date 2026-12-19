@@ -91,6 +91,7 @@ import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -105,6 +106,7 @@ class EditorActivity : ComponentActivity() {
         }
 
         super.onCreate(savedInstanceState)
+        requestHighRefreshRate()
         enableEdgeToEdge()
         setContent {
             SafeShotTheme {
@@ -142,6 +144,24 @@ class EditorActivity : ComponentActivity() {
         } else {
             @Suppress("DEPRECATION")
             overridePendingTransition(0, 0)
+        }
+    }
+
+    private fun requestHighRefreshRate() {
+        val activeDisplay = display ?: return
+        val currentMode = activeDisplay.mode
+        val bestMode = activeDisplay.supportedModes
+            .filter {
+                it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+            }
+            .maxByOrNull { it.refreshRate }
+            ?: return
+        val attrs = window.attributes
+        if (attrs.preferredDisplayModeId != bestMode.modeId || attrs.preferredRefreshRate != bestMode.refreshRate) {
+            attrs.preferredDisplayModeId = bestMode.modeId
+            attrs.preferredRefreshRate = bestMode.refreshRate
+            window.attributes = attrs
         }
     }
 }
@@ -197,7 +217,9 @@ private fun EditorScreen(
             var activeDoc = if (replayGeneration == 0) initialBaseDocument else controller.uiState.value.document
             if (replayGeneration == 0 && capture.initialDocument == null) {
                 val detected = runCatching {
-                    PrivacyDetectorRegistry.activeDetector?.detect(bitmap)
+                    withTimeoutOrNull(1500L) {
+                        PrivacyDetectorRegistry.activeDetector?.detect(bitmap)
+                    }
                 }.getOrNull()
                 if (!detected.isNullOrEmpty()) {
                     activeDoc = activeDoc.copy(items = detected)
@@ -246,26 +268,26 @@ private fun EditorScreen(
             .toPx()
     }
     val topMarginPx = with(density) { 12.dp.toPx() }
-    val bottomMarginPx = with(density) { 24.dp.toPx() }
-    val capsuleSlideDistancePx = with(density) { 96.dp.toPx() }
+    val bottomMarginPx = with(density) { 10.dp.toPx() }
+    val capsuleSlideDistancePx = with(density) { 84.dp.toPx() }
+    val snapTriggerDistancePx = with(density) { 48.dp.toPx() }
 
     var containerHeightPx by remember { mutableIntStateOf(0) }
     var capsuleHeightPx by remember { mutableIntStateOf(0) }
-    var initializedOffset by remember { mutableStateOf(false) }
-    val offsetY = remember { Animatable(0f) }
+    var dockedToBottom by remember(capture.capturedAtMillis) { mutableStateOf(true) }
+    var isDraggingCapsule by remember(capture.capturedAtMillis) { mutableStateOf(false) }
+    var initializedOffset by remember(capture.capturedAtMillis) { mutableStateOf(false) }
+    val offsetY = remember(capture.capturedAtMillis) { Animatable(0f) }
 
     val topAnchorY = topInsetsPx + topMarginPx
     val bottomAnchorY = (containerHeightPx - bottomInsetsPx - bottomMarginPx - capsuleHeightPx)
         .coerceAtLeast(topAnchorY)
 
-    LaunchedEffect(containerHeightPx, capsuleHeightPx, bottomAnchorY) {
-        if (containerHeightPx > 0 && capsuleHeightPx > 0) {
-            if (!initializedOffset) {
-                offsetY.snapTo(bottomAnchorY)
-                initializedOffset = true
-            } else {
-                offsetY.snapTo(offsetY.value.coerceIn(topAnchorY, bottomAnchorY))
-            }
+    LaunchedEffect(containerHeightPx, capsuleHeightPx, topAnchorY, bottomAnchorY) {
+        if (containerHeightPx > 0 && capsuleHeightPx > 0 && !isDraggingCapsule) {
+            val targetY = if (dockedToBottom) bottomAnchorY else topAnchorY
+            offsetY.snapTo(targetY)
+            initializedOffset = true
         }
     }
 
@@ -282,6 +304,7 @@ private fun EditorScreen(
     }
 
     fun triggerSandboxReplay() {
+        dockedToBottom = true
         scope.launch {
             offsetY.snapTo(bottomAnchorY)
             capsuleEntrance.snapTo(0f)
@@ -417,7 +440,9 @@ private fun EditorScreen(
                     alpha = if (initializedOffset) progress.coerceIn(0f, 1f) else 0f
                     translationY = (1f - progress) * capsuleSlideDistancePx
                 }
-                .systemGestureExclusion()
+                .then(
+                    if (!isDraggingCapsule && !isPlayingVeil) Modifier.systemGestureExclusion() else Modifier
+                )
                 .onSizeChanged { capsuleHeightPx = it.height }
         ) {
             OneUiFloatingCapsule(
@@ -434,28 +459,30 @@ private fun EditorScreen(
                 onDelete = { if (!isBusy) onClose() },
                 onDragDelta = { deltaY ->
                     if (!isPlayingVeil) {
+                        isDraggingCapsule = true
                         scope.launch {
                             offsetY.snapTo((offsetY.value + deltaY).coerceIn(topAnchorY, bottomAnchorY))
                         }
                     }
                 },
-                onDragRelease = { lastDeltaY ->
+                onDragRelease = { totalDragY, lastDeltaY ->
                     if (!isPlayingVeil) {
                         scope.launch {
-                            val midY = (topAnchorY + bottomAnchorY) / 2f
-                            val snapToTop = when {
-                                lastDeltaY < -14f -> true
-                                lastDeltaY > 14f -> false
-                                else -> offsetY.value < midY
+                            val snapToTop = if (dockedToBottom) {
+                                lastDeltaY < -6f || totalDragY < -snapTriggerDistancePx
+                            } else {
+                                !(lastDeltaY > 6f || totalDragY > snapTriggerDistancePx)
                             }
+                            dockedToBottom = !snapToTop
                             val targetY = if (snapToTop) topAnchorY else bottomAnchorY
                             offsetY.animateTo(
                                 targetValue = targetY,
                                 animationSpec = spring(
-                                    dampingRatio = 0.78f,
-                                    stiffness = Spring.StiffnessMediumLow
+                                    dampingRatio = 0.80f,
+                                    stiffness = 750f
                                 )
                             )
+                            isDraggingCapsule = false
                         }
                     }
                 }
@@ -478,7 +505,7 @@ private fun OneUiFloatingCapsule(
     onShare: () -> Unit,
     onDelete: () -> Unit,
     onDragDelta: (Float) -> Unit,
-    onDragRelease: (Float) -> Unit
+    onDragRelease: (totalDragY: Float, lastDeltaY: Float) -> Unit
 ) {
     val capsuleShape = RoundedCornerShape(999.dp)
 
@@ -510,7 +537,7 @@ private fun OneUiFloatingCapsule(
                         if (!change.pressed) {
                             if (dragging) {
                                 change.consume()
-                                onDragRelease(lastDeltaY)
+                                onDragRelease(lastRootY - startRootY, lastDeltaY)
                             }
                             break
                         }
