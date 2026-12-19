@@ -74,8 +74,8 @@ data class LumaVeilPreset(
             loaderRgbShift = 20f,
             loaderRgbOpacity = 0.25f,
             loaderRgbAngle = 99f,
-            cornerRadiusVirtualPx = 40f,
-            featherWidthVirtualPx = 12f
+            cornerRadiusVirtualPx = 0f,
+            featherWidthVirtualPx = 0f
         )
 
         val DARK = LumaVeilPreset(
@@ -99,8 +99,8 @@ data class LumaVeilPreset(
             loaderRgbShift = 23.5f,
             loaderRgbOpacity = 1.0f,
             loaderRgbAngle = 90f,
-            cornerRadiusVirtualPx = 40f,
-            featherWidthVirtualPx = 22f
+            cornerRadiusVirtualPx = 0f,
+            featherWidthVirtualPx = 0f
         )
     }
 }

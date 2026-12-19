@@ -37,6 +37,15 @@ import kotlin.math.min
  *   Gamma-2.2 Linear Color Dodge flash bloom + 3D-wave pure-white honeycomb particle pockets
  *   (`progress`: 0f -> 1f).
  */
+/**
+ * Shares the live shader clock with offscreen PNG export so Save / Share freezes
+ * the exact LumaVeil wave & honeycomb prism frame visible on screen at that moment.
+ */
+object RedactionMistSnapshotState {
+    @Volatile
+    var lastTimeSec: Float = 0f
+}
+
 data class RedactionMistBox(
     val left: Float,
     val top: Float,
@@ -384,6 +393,7 @@ private class RedactionMistGlRenderer(
 
                 if (!doClearOnly && boxes.isNotEmpty()) {
                     val elapsedSec = ((System.nanoTime() - startNs) / 1_000_000_000.0).toFloat()
+                    RedactionMistSnapshotState.lastTimeSec = elapsedSec
 
                     GLES30.glEnable(GLES30.GL_BLEND)
                     GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
