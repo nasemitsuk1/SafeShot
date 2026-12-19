@@ -10,37 +10,44 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -48,10 +55,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -131,27 +143,57 @@ private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
 @Composable
 fun SafeShotTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
+    val oneUiColors = if (dark) DarkOneUiColors else LightOneUiColors
     val colors = if (dark) {
         darkColorScheme(
-            background = Color(0xFF000000),
-            surface = Color(0xFF17171A),
-            surfaceVariant = Color(0xFF222328),
-            primary = Color(0xFF3B82F6)
+            background = oneUiColors.background,
+            surface = oneUiColors.card,
+            surfaceVariant = oneUiColors.masterPill,
+            primary = oneUiColors.accent,
+            onBackground = oneUiColors.textPrimary,
+            onSurface = oneUiColors.textPrimary,
+            onSurfaceVariant = oneUiColors.textSecondary
         )
     } else {
         lightColorScheme(
-            background = Color(0xFFF4F5F7),
-            surface = Color(0xFFFFFFFF),
-            surfaceVariant = Color(0xFFE9ECF2),
-            primary = Color(0xFF2563EB)
+            background = oneUiColors.background,
+            surface = oneUiColors.card,
+            surfaceVariant = oneUiColors.masterPill,
+            primary = oneUiColors.accent,
+            onBackground = oneUiColors.textPrimary,
+            onSurface = oneUiColors.textPrimary,
+            onSurfaceVariant = oneUiColors.textSecondary
         )
     }
-    MaterialTheme(colorScheme = colors, content = content)
+    CompositionLocalProvider(LocalOneUiColors provides oneUiColors) {
+        MaterialTheme(colorScheme = colors, content = content)
+    }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MainSetupScreen(
+    onOpenAppDetails: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit,
+    onSelfTestCapture: () -> Unit,
+    onLaunchAnimationSandbox: (Boolean) -> Unit
+) {
+    MaterialTheme(
+        colorScheme = MaterialTheme.colorScheme,
+        typography = MaterialTheme.typography.withOneUiFont()
+    ) {
+        MainSetupScreenContent(
+            onOpenAppDetails = onOpenAppDetails,
+            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+            onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
+            onSelfTestCapture = onSelfTestCapture,
+            onLaunchAnimationSandbox = onLaunchAnimationSandbox
+        )
+    }
+}
+
+@Composable
+private fun MainSetupScreenContent(
     onOpenAppDetails: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
@@ -161,6 +203,7 @@ private fun MainSetupScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val systemDark = isSystemInDarkTheme()
+    val colors = LocalOneUiColors.current
     val isServiceRunning by SafeShotAccessibilityService.isRunning.collectAsState()
 
     var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
@@ -172,6 +215,27 @@ private fun MainSetupScreen(
     var animDurationMs by remember { mutableFloatStateOf(CaptureSettingsStore.getAnimationDurationMs(context).toFloat()) }
     var animThemeMode by remember { mutableStateOf(CaptureSettingsStore.getAnimationThemeMode(context)) }
 
+    var showMenu by remember { mutableStateOf(false) }
+    var showExportStyleDialog by remember { mutableStateOf(false) }
+    var showThemeModeDialog by remember { mutableStateOf(false) }
+    var showTriggerGuideDialog by remember { mutableStateOf(false) }
+    var showSetupDialog by remember { mutableStateOf(false) }
+
+    val scrollState = rememberScrollState()
+    // Calibrated to SM_S9370 One UI 9 Settings geometry (title ~148dp, first card/pill ~291dp from screen top)
+    val expandedHeaderHeight = 196.dp
+    val toolbarHeight = 56.dp
+    val headerToPillGap = 6.dp
+    val collapseRangePx = with(LocalDensity.current) { expandedHeaderHeight.toPx() }
+    val collapseProgress by remember {
+        derivedStateOf { (scrollState.value / collapseRangePx).coerceIn(0f, 1f) }
+    }
+    val toolbarOffsetPx by remember {
+        derivedStateOf { (collapseRangePx - scrollState.value).coerceAtLeast(0f) }
+    }
+    val expandedTitleAlpha = (1f - collapseProgress * 1.6f).coerceIn(0f, 1f)
+    val collapsedTitleAlpha = ((collapseProgress - 0.55f) / 0.45f).coerceIn(0f, 1f)
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -182,365 +246,469 @@ private fun MainSetupScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background
-    ) { innerPadding ->
+    val secFormatted = String.format(Locale.US, "%.2f s", animDurationMs / 1000f)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background)
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 20.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .verticalScroll(scrollState)
+                .statusBarsPadding()
+                .navigationBarsPadding()
         ) {
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = "SafeShot",
-                style = MaterialTheme.typography.headlineLarge,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = "100% Offline Privacy Screenshot & Redaction",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            // 1. Accessibility Service Setup
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            // One UI 9 Settings proportioned centered title block (no subtitle)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(expandedHeaderHeight)
+                    .padding(top = 34.dp)
+                    .alpha(expandedTitleAlpha),
+                contentAlignment = Alignment.Center
             ) {
-                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Accessibility Capture Service", fontWeight = FontWeight.SemiBold)
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (isServiceRunning) Color(0x2610B981) else Color(0x26EF4444)
-                        ) {
-                            Text(
-                                text = if (isServiceRunning) "Active" else "Off",
-                                color = if (isServiceRunning) Color(0xFF10B981) else Color(0xFFEF4444),
-                                style = MaterialTheme.typography.labelMedium,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
+                Text(
+                    text = "Safe Shot",
+                    color = colors.textPrimary,
+                    fontSize = 34.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.4).sp
+                )
+            }
 
-                    Text(
-                        text = "For sideloaded APKs on Android 15+, tap Step 1, open the top-right menu (⋮) -> Allow restricted settings, then tap Step 2 to enable SafeShot and its Side + Volume Up shortcut.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+            // Reserves vertical slot for the official collapsing toolbar row (⋮ sits above the On pill)
+            Spacer(modifier = Modifier.height(toolbarHeight + headerToPillGap))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        FilledTonalButton(
-                            onClick = onOpenAppDetails,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(999.dp)
-                        ) {
-                            Text("1. App Info")
-                        }
-                        Button(
-                            onClick = onOpenAccessibilitySettings,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(999.dp)
-                        ) {
-                            Text("2. Accessibility")
-                        }
-                    }
-
+            // Nice Shot style master switch pill linked to Accessibility Capture Service
+            OneUiMasterSwitchBar(
+                checked = isServiceRunning,
+                label = if (isServiceRunning) "On" else "Off",
+                subtitle = null,
+                onClick = {
                     if (isServiceRunning) {
-                        FilledTonalButton(
-                            onClick = onSelfTestCapture,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(999.dp)
-                        ) {
-                            Text("Test Capture Now")
-                        }
-                    }
-                }
-            }
-
-            // 2. Background Keep-Alive (Samsung One UI Battery Exemption)
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Background Keep-Alive", fontWeight = FontWeight.SemiBold)
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (batteryExempt) Color(0x2610B981) else Color(0x26F59E0B)
-                        ) {
-                            Text(
-                                text = if (batteryExempt) "Unrestricted" else "Optimized",
-                                color = if (batteryExempt) Color(0xFF10B981) else Color(0xFFF59E0B),
-                                style = MaterialTheme.typography.labelMedium,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    Text(
-                        text = "Prevent One UI from killing the capture service in the background. Also add SafeShot under Settings -> Battery -> Background usage limits -> Never auto sleeping apps.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    if (!batteryExempt) {
-                        Button(
-                            onClick = onRequestBatteryUnrestricted,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(999.dp)
-                        ) {
-                            Text("Allow Unrestricted Battery")
-                        }
+                        onOpenAccessibilitySettings()
                     } else {
-                        FilledTonalButton(
-                            onClick = onOpenAppDetails,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(999.dp)
-                        ) {
-                            Text("Open Battery & App Info")
-                        }
+                        showSetupDialog = true
                     }
                 }
-            }
+            )
 
-            // 3. LumaVeil Transition Effect
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+            // Compact sideload setup prompt shown only while the service is off
+            if (!isServiceRunning) {
+                Spacer(modifier = Modifier.height(OneUiTokens.GroupSpacing))
+                OneUiGroupCard {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = OneUiTokens.RowHorizontalPadding, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("LumaVeil Transition Effect", fontWeight = FontWeight.SemiBold)
-                            Text(
-                                text = "Syncs transition veil, redaction mist, brackets & toolbar",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = animEnabled,
-                            onCheckedChange = { enabled ->
-                                animEnabled = enabled
-                                CaptureSettingsStore.setAnimationEnabled(context, enabled)
-                            }
-                        )
-                    }
-
-                    val secFormatted = String.format(Locale.US, "%.2f s", animDurationMs / 1000f)
-                    Text(
-                        text = "Total Transition Duration: ${animDurationMs.roundToLong()} ms ($secFormatted)",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    Slider(
-                        value = animDurationMs,
-                        onValueChange = { animDurationMs = it },
-                        onValueChangeFinished = {
-                            CaptureSettingsStore.setAnimationDurationMs(context, animDurationMs.roundToLong())
-                        },
-                        valueRange = 500f..1800f,
-                        enabled = animEnabled
-                    )
-
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        LumaVeilThemeMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = animThemeMode == mode,
-                                onClick = {
-                                    animThemeMode = mode
-                                    CaptureSettingsStore.setAnimationThemeMode(context, mode)
-                                },
-                                label = { Text(mode.displayName) },
-                                enabled = animEnabled
-                            )
-                        }
-                    }
-
-                    Button(
-                        onClick = {
-                            if (!animEnabled) {
-                                animEnabled = true
-                                CaptureSettingsStore.setAnimationEnabled(context, true)
-                            }
-                            val preferDark = when (animThemeMode) {
-                                LumaVeilThemeMode.SYSTEM -> systemDark
-                                LumaVeilThemeMode.DARK -> true
-                                LumaVeilThemeMode.LIGHT -> false
-                                LumaVeilThemeMode.ALTERNATE -> systemDark
-                                LumaVeilThemeMode.RANDOM -> Random.nextBoolean()
-                            }
-                            onLaunchAnimationSandbox(preferDark)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Text("Preview $secFormatted LumaVeil")
-                    }
-                }
-            }
-
-            // 4. Capture & Export Preferences
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("Capture & Export", fontWeight = FontWeight.SemiBold)
-
-                    // Exported Redaction Style (Match LumaVeil default vs Classic Black)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "Exported Redaction Style",
-                            style = MaterialTheme.typography.bodyMedium,
+                            text = "Set up Accessibility Service",
+                            color = colors.textPrimary,
+                            fontSize = 16.sp,
                             fontWeight = FontWeight.Medium
                         )
                         Text(
-                            text = when (exportStyle) {
-                                RedactionExportStyle.MATCH_LUMAVEIL ->
-                                    "Irreversible static frosted mist synced to the session Light/Dark theme."
-                                RedactionExportStyle.CLASSIC_BLACK ->
-                                    "Irreversible sharp-corner pure black (#000000) bars."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = "For sideloaded APKs on Android 15+: open Step 1 -> menu (⋮) -> Allow restricted settings, then enable SafeShot in Step 2.",
+                            color = colors.textSecondary,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp
                         )
-                        FlowRow(
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            RedactionExportStyle.entries.forEach { style ->
-                                FilterChip(
-                                    selected = exportStyle == style,
-                                    onClick = {
-                                        exportStyle = style
-                                        CaptureSettingsStore.setRedactionExportStyle(context, style)
-                                    },
-                                    label = { Text(style.displayName) }
+                            FilledTonalButton(
+                                onClick = onOpenAppDetails,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(percent = 50),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = colors.masterPill,
+                                    contentColor = colors.textPrimary
                                 )
+                            ) {
+                                Text("1. App Info", fontSize = 14.sp)
+                            }
+                            Button(
+                                onClick = onOpenAccessibilitySettings,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(percent = 50),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.accent,
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                Text("2. Accessibility", fontSize = 14.sp)
                             }
                         }
                     }
+                }
+            }
 
-                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text("Save Original Copy", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            Text(
-                                text = if (saveOriginal) {
-                                    "Dual-save original (DCIM/Screenshots) + redacted (Pictures/SafeShot)"
-                                } else {
-                                    "Redacted only (Pictures/SafeShot)"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = saveOriginal,
-                            onCheckedChange = { enabled ->
-                                saveOriginal = enabled
-                                CaptureSettingsStore.setSaveOriginalEnabled(context, enabled)
-                            }
-                        )
+            // Group 1: Screenshots (Nice Shot structure)
+            OneUiSectionHeader(title = "Screenshots")
+            OneUiGroupCard {
+                OneUiActionRow(
+                    title = "Redaction style",
+                    subtitle = when (exportStyle) {
+                        RedactionExportStyle.MATCH_LUMAVEIL ->
+                            "Static frosted mist synced to session theme."
+                        RedactionExportStyle.CLASSIC_BLACK ->
+                            "Sharp-corner pure black (#000000) bars."
+                    },
+                    valueText = exportStyle.displayName,
+                    showChevron = false,
+                    onClick = { showExportStyleDialog = true }
+                )
+                OneUiInsetDivider()
+                OneUiSwitchRow(
+                    title = "Save original copy",
+                    subtitle = if (saveOriginal) {
+                        "Keep original in DCIM/Screenshots and redacted in Pictures/SafeShot."
+                    } else {
+                        "Save redacted copy only in Pictures/SafeShot."
+                    },
+                    checked = saveOriginal,
+                    onCheckedChange = { enabled ->
+                        saveOriginal = enabled
+                        CaptureSettingsStore.setSaveOriginalEnabled(context, enabled)
                     }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text("Auto-Crop Status Bar", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            Text(
-                                text = "Trims the visible top status bar on fullscreen captures; skips shared images and fullscreen apps.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = autoCropStatusBar,
-                            onCheckedChange = { enabled ->
-                                autoCropStatusBar = enabled
-                                CaptureSettingsStore.setAutoCropStatusBar(context, enabled)
-                            }
-                        )
+                )
+                OneUiInsetDivider()
+                OneUiSwitchRow(
+                    title = "Auto-crop status bar",
+                    subtitle = "Trim the top status bar on fullscreen captures; skips shared images.",
+                    checked = autoCropStatusBar,
+                    onCheckedChange = { enabled ->
+                        autoCropStatusBar = enabled
+                        CaptureSettingsStore.setAutoCropStatusBar(context, enabled)
                     }
+                )
+            }
 
-                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+            // Group 2: LumaVeil transition
+            OneUiSectionHeader(title = "LumaVeil transition")
+            OneUiGroupCard {
+                OneUiSwitchRow(
+                    title = "Transition effect",
+                    subtitle = "Syncs transition veil, redaction mist, brackets and toolbar.",
+                    checked = animEnabled,
+                    onCheckedChange = { enabled ->
+                        animEnabled = enabled
+                        CaptureSettingsStore.setAnimationEnabled(context, enabled)
+                    }
+                )
+                OneUiInsetDivider()
+                OneUiSliderRow(
+                    title = "Duration",
+                    valueLabel = "${animDurationMs.roundToLong()} ms ($secFormatted)",
+                    value = animDurationMs,
+                    valueRange = 500f..1800f,
+                    enabled = animEnabled,
+                    onValueChange = { animDurationMs = it },
+                    onValueChangeFinished = {
+                        CaptureSettingsStore.setAnimationDurationMs(context, animDurationMs.roundToLong())
+                    }
+                )
+                OneUiInsetDivider()
+                OneUiActionRow(
+                    title = "Theme mode",
+                    subtitle = "Light and dark polarity used during the transition.",
+                    valueText = animThemeMode.displayName,
+                    showChevron = false,
+                    enabled = animEnabled,
+                    onClick = { showThemeModeDialog = true }
+                )
+                OneUiInsetDivider()
+                OneUiActionRow(
+                    title = "Preview transition",
+                    subtitle = "Run a $secFormatted sandbox preview in the editor.",
+                    onClick = {
+                        if (!animEnabled) {
+                            animEnabled = true
+                            CaptureSettingsStore.setAnimationEnabled(context, true)
+                        }
+                        val preferDark = when (animThemeMode) {
+                            LumaVeilThemeMode.SYSTEM -> systemDark
+                            LumaVeilThemeMode.DARK -> true
+                            LumaVeilThemeMode.LIGHT -> false
+                            LumaVeilThemeMode.ALTERNATE -> systemDark
+                            LumaVeilThemeMode.RANDOM -> Random.nextBoolean()
+                        }
+                        onLaunchAnimationSandbox(preferDark)
+                    }
+                )
+            }
 
-                    Text(
-                        text = "Quick Settings Collapse Delay: ${tileDelay.roundToLong()} ms",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    Slider(
-                        value = tileDelay,
-                        onValueChange = { tileDelay = it },
-                        onValueChangeFinished = {
-                            CaptureSettingsStore.setTileDelayMs(context, tileDelay.roundToLong())
-                        },
-                        valueRange = 200f..750f
+            // Group 3: Triggers & background
+            OneUiSectionHeader(title = "Triggers & background")
+            OneUiGroupCard {
+                OneUiSliderRow(
+                    title = "Quick Settings delay",
+                    valueLabel = "${tileDelay.roundToLong()} ms",
+                    value = tileDelay,
+                    valueRange = 200f..750f,
+                    onValueChange = { tileDelay = it },
+                    onValueChangeFinished = {
+                        CaptureSettingsStore.setTileDelayMs(context, tileDelay.roundToLong())
+                    }
+                )
+                OneUiInsetDivider()
+                OneUiActionRow(
+                    title = "Trigger methods",
+                    subtitle = "Side + Volume Up, Quick Settings tile, or System Share.",
+                    onClick = { showTriggerGuideDialog = true }
+                )
+                OneUiInsetDivider()
+                OneUiActionRow(
+                    title = "Background keep-alive",
+                    subtitle = if (batteryExempt) {
+                        "Unrestricted · Tap to open App Info"
+                    } else {
+                        "Optimized · Tap to exempt from battery limits"
+                    },
+                    subtitleColor = if (batteryExempt) colors.success else colors.warning,
+                    onClick = {
+                        if (batteryExempt) {
+                            onOpenAppDetails()
+                        } else {
+                            onRequestBatteryUnrestricted()
+                        }
+                    }
+                )
+                if (isServiceRunning) {
+                    OneUiInsetDivider()
+                    OneUiActionRow(
+                        title = "Test capture now",
+                        subtitle = "Run a 150 ms self-test capture using the active service.",
+                        onClick = onSelfTestCapture
                     )
                 }
             }
 
-            // 5. Trigger Setup
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Trigger Setup", fontWeight = FontWeight.SemiBold)
-                    Text(
-                        text = "1. Side + Volume Up (Recommended): Accessibility -> Installed apps -> SafeShot Capture Service -> SafeShot shortcut -> Press Side and Volume up buttons.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "2. Quick Settings Tile: Pull down Quick Panel -> Edit -> Add SafeShot.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "3. System Share (No A11y): Take a regular screenshot -> tap Share -> Redact with SafeShot.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(72.dp))
         }
+
+        // Solid status bar backing so scrolled cards never bleed behind status icons
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsTopHeight(WindowInsets.statusBars)
+                .background(colors.background)
+        )
+
+        // Official Nice Shot / One UI collapsing toolbar row: sits right above On pill when expanded,
+        // rides up smoothly and pins beneath the status bar when scrolled
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .offset { IntOffset(0, toolbarOffsetPx.roundToInt()) }
+                .height(toolbarHeight)
+                .background(colors.background.copy(alpha = collapsedTitleAlpha))
+                .padding(start = 24.dp, end = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Safe Shot",
+                color = colors.textPrimary,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.alpha(collapsedTitleAlpha)
+            )
+            Box {
+                IconButton(onClick = { showMenu = true }) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "More options",
+                        tint = colors.textPrimary
+                    )
+                }
+                DropdownMenu(
+                    expanded = showMenu,
+                    onDismissRequest = { showMenu = false },
+                    containerColor = colors.card
+                ) {
+                    if (isServiceRunning) {
+                        DropdownMenuItem(
+                            text = { Text("Test capture now", color = colors.textPrimary) },
+                            onClick = {
+                                showMenu = false
+                                onSelfTestCapture()
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("App info & permissions", color = colors.textPrimary) },
+                        onClick = {
+                            showMenu = false
+                            onOpenAppDetails()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Accessibility settings", color = colors.textPrimary) },
+                        onClick = {
+                            showMenu = false
+                            onOpenAccessibilitySettings()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Trigger methods", color = colors.textPrimary) },
+                        onClick = {
+                            showMenu = false
+                            showTriggerGuideDialog = true
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showExportStyleDialog) {
+        OneUiSingleChoiceDialog(
+            title = "Redaction style",
+            options = RedactionExportStyle.entries,
+            selected = exportStyle,
+            labelOf = { it.displayName },
+            descriptionOf = { style ->
+                when (style) {
+                    RedactionExportStyle.MATCH_LUMAVEIL ->
+                        "Irreversible static frosted mist synced to the session Light/Dark theme."
+                    RedactionExportStyle.CLASSIC_BLACK ->
+                        "Irreversible sharp-corner pure black (#000000) bars."
+                }
+            },
+            onSelect = { style ->
+                exportStyle = style
+                CaptureSettingsStore.setRedactionExportStyle(context, style)
+            },
+            onDismiss = { showExportStyleDialog = false }
+        )
+    }
+
+    if (showThemeModeDialog) {
+        OneUiSingleChoiceDialog(
+            title = "Theme mode",
+            options = LumaVeilThemeMode.entries,
+            selected = animThemeMode,
+            labelOf = { it.displayName },
+            onSelect = { mode ->
+                animThemeMode = mode
+                CaptureSettingsStore.setAnimationThemeMode(context, mode)
+            },
+            onDismiss = { showThemeModeDialog = false }
+        )
+    }
+
+    if (showTriggerGuideDialog) {
+        OneUiBottomDialog(
+            title = "Trigger methods",
+            dismissText = "Close",
+            onDismiss = { showTriggerGuideDialog = false }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                TriggerStepItem(
+                    title = "1. Side + Volume Up (Recommended)",
+                    detail = "Accessibility -> Installed apps -> SafeShot Capture Service -> SafeShot shortcut -> Press Side and Volume up buttons."
+                )
+                TriggerStepItem(
+                    title = "2. Quick Settings Tile",
+                    detail = "Pull down Quick Panel -> Edit -> Add SafeShot."
+                )
+                TriggerStepItem(
+                    title = "3. System Share (No Accessibility)",
+                    detail = "Take a regular screenshot -> tap Share -> Redact with SafeShot."
+                )
+            }
+        }
+    }
+
+    if (showSetupDialog) {
+        OneUiBottomDialog(
+            title = "Enable SafeShot service",
+            dismissText = "Close",
+            onDismiss = { showSetupDialog = false }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "For sideloaded APKs on Android 15+, tap Step 1, open the top-right menu (⋮) -> Allow restricted settings, then tap Step 2 to enable SafeShot.",
+                    color = colors.textSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp
+                )
+                Text(
+                    text = "Tip: Also add SafeShot under Settings -> Battery -> Background usage limits -> Never auto sleeping apps.",
+                    color = colors.textSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            showSetupDialog = false
+                            onOpenAppDetails()
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(percent = 50),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = colors.masterPill,
+                            contentColor = colors.textPrimary
+                        )
+                    ) {
+                        Text("1. App Info", fontSize = 14.sp)
+                    }
+                    Button(
+                        onClick = {
+                            showSetupDialog = false
+                            onOpenAccessibilitySettings()
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(percent = 50),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text("2. Accessibility", fontSize = 14.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TriggerStepItem(title: String, detail: String) {
+    val colors = LocalOneUiColors.current
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = title,
+            color = colors.textPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium
+        )
+        Text(
+            text = detail,
+            color = colors.textSecondary,
+            fontSize = 13.sp,
+            lineHeight = 18.sp
+        )
     }
 }
