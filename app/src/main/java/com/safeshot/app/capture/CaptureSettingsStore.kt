@@ -8,13 +8,16 @@ object CaptureSettingsStore {
     private const val KEY_OHO_DELAY_MS = "oho_delay_ms"
     private const val KEY_TILE_DELAY_MS = "tile_delay_ms"
     private const val KEY_AUTO_CROP_STATUS_BAR = "auto_crop_status_bar"
+    private const val KEY_SAVE_ORIGINAL_ENABLED = "save_original_enabled"
     private const val KEY_ANIMATION_ENABLED = "luma_veil_enabled"
     private const val KEY_ANIMATION_DURATION_MS = "luma_veil_duration_ms"
     private const val KEY_ANIMATION_THEME_MODE = "luma_veil_theme_mode"
+    private const val KEY_ANIMATION_ALTERNATE_NEXT_DARK = "luma_veil_alternate_next_dark"
 
     const val DEFAULT_OHO_DELAY_MS = 180L
     const val DEFAULT_TILE_DELAY_MS = 500L
     const val DEFAULT_AUTO_CROP_STATUS_BAR = false
+    const val DEFAULT_SAVE_ORIGINAL_ENABLED = true
     const val DEFAULT_ANIMATION_ENABLED = true
     const val DEFAULT_ANIMATION_DURATION_MS = 1000L
 
@@ -90,5 +93,24 @@ object CaptureSettingsStore {
             .edit()
             .putString(KEY_ANIMATION_THEME_MODE, mode.storageKey)
             .apply()
+    }
+
+    fun getSaveOriginalEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SAVE_ORIGINAL_ENABLED, DEFAULT_SAVE_ORIGINAL_ENABLED)
+    }
+
+    fun setSaveOriginalEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SAVE_ORIGINAL_ENABLED, enabled)
+            .apply()
+    }
+
+    fun consumeNextAlternatingDark(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val nextDark = prefs.getBoolean(KEY_ANIMATION_ALTERNATE_NEXT_DARK, false)
+        prefs.edit().putBoolean(KEY_ANIMATION_ALTERNATE_NEXT_DARK, !nextDark).apply()
+        return nextDark
     }
 }

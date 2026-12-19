@@ -5,6 +5,7 @@
     <!-- 100% offline privacy guarantee: strip any transitive network permissions from ML Kit -->
     <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:allowBackup="false"
@@ -58,7 +59,6 @@
             </intent-filter>
         </activity>
 
-        <!-- Layer 2: Lean One UI Redaction Editor -->
         <!-- Layer 2: Lean One UI Redaction Editor -->
         <activity
             android:name=".ui.EditorActivity"

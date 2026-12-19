@@ -29,7 +29,8 @@ class MediaStoreSafeExporter(
     override suspend fun export(
         original: Bitmap,
         document: EditorDocument,
-        statusBarHeightPx: Int
+        statusBarHeightPx: Int,
+        saveOriginal: Boolean
     ): Result<ExportResult> = withContext(Dispatchers.IO) {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val originalName = "SafeShot_orig_$timestamp.png"
@@ -43,11 +44,15 @@ class MediaStoreSafeExporter(
                 statusBarHeightPx = statusBarHeightPx
             )
 
-            val originalUri = savePngToGallery(
-                bitmap = original,
-                displayName = originalName,
-                relativePath = "${Environment.DIRECTORY_DCIM}/Screenshots"
-            )
+            val originalUri = if (saveOriginal) {
+                savePngToGallery(
+                    bitmap = original,
+                    displayName = originalName,
+                    relativePath = "${Environment.DIRECTORY_DCIM}/Screenshots"
+                )
+            } else {
+                null
+            }
 
             val redactedUri = savePngToGallery(
                 bitmap = redactedBitmap,

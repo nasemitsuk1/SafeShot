@@ -1,8 +1,11 @@
 package com.safeshot.app.ui
 
+import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -10,6 +13,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,6 +29,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -33,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -45,6 +52,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.safeshot.app.animation.AnimationSandboxGenerator
 import com.safeshot.app.animation.LumaVeilThemeMode
 import com.safeshot.app.capture.CaptureSessionStore
@@ -53,6 +63,7 @@ import com.safeshot.app.capture.SafeShotAccessibilityService
 import com.safeshot.app.model.CaptureSource
 import java.util.Locale
 import kotlin.math.roundToLong
+import kotlin.random.Random
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,14 +73,13 @@ class MainActivity : ComponentActivity() {
             SafeShotTheme {
                 MainSetupScreen(
                     onOpenAppDetails = {
-                        val intent = Intent(
-                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.fromParts("package", packageName, null)
-                        )
-                        startActivity(intent)
+                        openAppDetails()
                     },
                     onOpenAccessibilitySettings = {
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    },
+                    onRequestBatteryUnrestricted = {
+                        requestIgnoreBatteryOptimizations()
                     },
                     onSelfTestCapture = {
                         SafeShotAccessibilityService.instance?.requestCapture(
@@ -89,6 +99,32 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    private fun openAppDetails() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null)
+        )
+        startActivity(intent)
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestIgnoreBatteryOptimizations() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.fromParts("package", packageName, null)
+            )
+            startActivity(intent)
+        } catch (_: Throwable) {
+            openAppDetails()
+        }
+    }
+}
+
+private fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
 }
 
 @Composable
@@ -112,21 +148,37 @@ fun SafeShotTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = colors, content = content)
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MainSetupScreen(
     onOpenAppDetails: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onRequestBatteryUnrestricted: () -> Unit,
     onSelfTestCapture: () -> Unit,
     onLaunchAnimationSandbox: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val systemDark = isSystemInDarkTheme()
     val isServiceRunning by SafeShotAccessibilityService.isRunning.collectAsState()
-    var ohoDelay by remember { mutableFloatStateOf(CaptureSettingsStore.getOhoDelayMs(context).toFloat()) }
+
+    var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     var tileDelay by remember { mutableFloatStateOf(CaptureSettingsStore.getTileDelayMs(context).toFloat()) }
+    var saveOriginal by remember { mutableStateOf(CaptureSettingsStore.getSaveOriginalEnabled(context)) }
+    var autoCropStatusBar by remember { mutableStateOf(CaptureSettingsStore.getAutoCropStatusBar(context)) }
     var animEnabled by remember { mutableStateOf(CaptureSettingsStore.getAnimationEnabled(context)) }
     var animDurationMs by remember { mutableFloatStateOf(CaptureSettingsStore.getAnimationDurationMs(context).toFloat()) }
     var animThemeMode by remember { mutableStateOf(CaptureSettingsStore.getAnimationThemeMode(context)) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                batteryExempt = isIgnoringBatteryOptimizations(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background
@@ -146,11 +198,12 @@ private fun MainSetupScreen(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "Offline Redaction Editor · Dual-Save Export",
+                text = "100% Offline Privacy Screenshot & Redaction",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
+            // 1. Accessibility Service Setup
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -176,7 +229,7 @@ private fun MainSetupScreen(
                     }
 
                     Text(
-                        text = "For sideloaded APKs on Android 15+, tap Step 1, open the top-right menu (⋮) -> Allow restricted settings, then tap Step 2 to enable SafeShot.",
+                        text = "For sideloaded APKs on Android 15+, tap Step 1, open the top-right menu (⋮) -> Allow restricted settings, then tap Step 2 to enable SafeShot and its Side + Volume Up shortcut.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -213,6 +266,58 @@ private fun MainSetupScreen(
                 }
             }
 
+            // 2. Background Keep-Alive (Samsung One UI Battery Exemption)
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Background Keep-Alive", fontWeight = FontWeight.SemiBold)
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (batteryExempt) Color(0x2610B981) else Color(0x26F59E0B)
+                        ) {
+                            Text(
+                                text = if (batteryExempt) "Unrestricted" else "Optimized",
+                                color = if (batteryExempt) Color(0xFF10B981) else Color(0xFFF59E0B),
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Prevent One UI from killing the capture service in the background. Also add SafeShot under Settings -> Battery -> Background usage limits -> Never auto sleeping apps.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    if (!batteryExempt) {
+                        Button(
+                            onClick = onRequestBatteryUnrestricted,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text("Allow Unrestricted Battery")
+                        }
+                    } else {
+                        FilledTonalButton(
+                            onClick = onOpenAppDetails,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(999.dp)
+                        ) {
+                            Text("Open Battery & App Info")
+                        }
+                    }
+                }
+            }
+
+            // 3. LumaVeil Transition Effect
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -226,7 +331,7 @@ private fun MainSetupScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("LumaVeil Transition Effect", fontWeight = FontWeight.SemiBold)
                             Text(
-                                text = "Gemini particle wave + Apparition contour reveal",
+                                text = "Particle wave + Apparition contour reveal",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -255,9 +360,10 @@ private fun MainSetupScreen(
                         enabled = animEnabled
                     )
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         LumaVeilThemeMode.entries.forEach { mode ->
                             FilterChip(
@@ -282,37 +388,78 @@ private fun MainSetupScreen(
                                 LumaVeilThemeMode.SYSTEM -> systemDark
                                 LumaVeilThemeMode.DARK -> true
                                 LumaVeilThemeMode.LIGHT -> false
+                                LumaVeilThemeMode.ALTERNATE -> systemDark
+                                LumaVeilThemeMode.RANDOM -> Random.nextBoolean()
                             }
                             onLaunchAnimationSandbox(preferDark)
                         },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(999.dp)
                     ) {
-                        Text("Preview $secFormatted LumaVeil & Bottom Bar")
+                        Text("Preview $secFormatted LumaVeil")
                     }
                 }
             }
 
-
+            // 4. Capture & Export Preferences
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
-                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Capture Delay Tuning", fontWeight = FontWeight.SemiBold)
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Capture & Export", fontWeight = FontWeight.SemiBold)
 
-                    Text(
-                        text = "OHO+ Gesture Fade Delay: ${ohoDelay.roundToLong()} ms",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    Slider(
-                        value = ohoDelay,
-                        onValueChange = { ohoDelay = it },
-                        onValueChangeFinished = {
-                            CaptureSettingsStore.setOhoDelayMs(context, ohoDelay.roundToLong())
-                        },
-                        valueRange = 0f..350f
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Save Original Copy", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = if (saveOriginal) {
+                                    "Dual-save original (DCIM/Screenshots) + redacted (Pictures/SafeShot)"
+                                } else {
+                                    "Redacted only (Pictures/SafeShot)"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = saveOriginal,
+                            onCheckedChange = { enabled ->
+                                saveOriginal = enabled
+                                CaptureSettingsStore.setSaveOriginalEnabled(context, enabled)
+                            }
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Auto-Crop Status Bar", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "Trims the visible top status bar on fullscreen captures; skips shared images and fullscreen apps.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = autoCropStatusBar,
+                            onCheckedChange = { enabled ->
+                                autoCropStatusBar = enabled
+                                CaptureSettingsStore.setAutoCropStatusBar(context, enabled)
+                            }
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
 
                     Text(
                         text = "Quick Settings Collapse Delay: ${tileDelay.roundToLong()} ms",
@@ -329,6 +476,7 @@ private fun MainSetupScreen(
                 }
             }
 
+            // 5. Trigger Setup
             Card(
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -336,7 +484,7 @@ private fun MainSetupScreen(
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Trigger Setup", fontWeight = FontWeight.SemiBold)
                     Text(
-                        text = "1. OHO+ Gesture: Good Lock -> One Hand Operation+ -> Home screen shortcuts -> SafeShot : Quick Capture.",
+                        text = "1. Side + Volume Up (Recommended): Accessibility -> Installed apps -> SafeShot Capture Service -> SafeShot shortcut -> Press Side and Volume up buttons.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

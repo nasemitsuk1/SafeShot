@@ -1,9 +1,11 @@
 package com.safeshot.app.animation
 
 enum class LumaVeilThemeMode(val storageKey: String, val displayName: String) {
-    SYSTEM("system", "Auto"),
-    LIGHT("light", "Light Veil"),
-    DARK("dark", "Dark Veil");
+    SYSTEM("system", "System"),
+    LIGHT("light", "Light"),
+    DARK("dark", "Dark"),
+    ALTERNATE("alternate", "Alternate"),
+    RANDOM("random", "Random");
 
     companion object {
         fun fromKey(key: String?): LumaVeilThemeMode {

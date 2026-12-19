@@ -25,7 +25,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import com.safeshot.app.capture.CaptureSettingsStore
+import kotlin.random.Random
 
 /**
  * Full-screen Compose wrapper around LumaVeilGlRenderer:
@@ -44,11 +47,16 @@ fun LumaVeilOverlay(
     onFinished: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val systemDark = isSystemInDarkTheme()
-    val useDarkVeil = when (themeMode) {
-        LumaVeilThemeMode.SYSTEM -> systemDark
-        LumaVeilThemeMode.DARK -> true
-        LumaVeilThemeMode.LIGHT -> false
+    val useDarkVeil = remember(rawBitmap, themeMode, systemDark) {
+        when (themeMode) {
+            LumaVeilThemeMode.SYSTEM -> systemDark
+            LumaVeilThemeMode.DARK -> true
+            LumaVeilThemeMode.LIGHT -> false
+            LumaVeilThemeMode.ALTERNATE -> CaptureSettingsStore.consumeNextAlternatingDark(context)
+            LumaVeilThemeMode.RANDOM -> Random.nextBoolean()
+        }
     }
     val preset = remember(useDarkVeil) {
         if (useDarkVeil) LumaVeilPreset.DARK else LumaVeilPreset.LIGHT

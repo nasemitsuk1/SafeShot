@@ -5,18 +5,19 @@ import android.net.Uri
 import com.safeshot.app.model.EditorDocument
 
 data class ExportResult(
-    val originalUri: Uri,
+    val originalUri: Uri?,
     val redactedUri: Uri
 )
 
 /**
  * Layer 3 contract: irreversible pure-black pixel flattening, metadata stripping,
- * and dual-version MediaStore export (DCIM/Screenshots + Pictures/SafeShot).
+ * and optional dual-version MediaStore export (DCIM/Screenshots + Pictures/SafeShot).
  */
 interface SafeExporter {
     suspend fun export(
         original: Bitmap,
         document: EditorDocument,
-        statusBarHeightPx: Int
+        statusBarHeightPx: Int,
+        saveOriginal: Boolean = true
     ): Result<ExportResult>
 }

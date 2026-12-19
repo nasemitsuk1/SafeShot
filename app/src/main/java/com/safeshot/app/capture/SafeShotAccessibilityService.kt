@@ -235,8 +235,12 @@ class SafeShotAccessibilityService : AccessibilityService() {
     private fun queryStatusBarHeightPx(): Int {
         return try {
             val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            wm.currentWindowMetrics.windowInsets
-                .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+            val insets = wm.currentWindowMetrics.windowInsets
+            if (!insets.isVisible(WindowInsets.Type.statusBars())) {
+                0
+            } else {
+                insets.getInsets(WindowInsets.Type.statusBars()).top
+            }
         } catch (_: Throwable) {
             val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
             if (resId > 0) resources.getDimensionPixelSize(resId) else 0

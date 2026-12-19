@@ -180,8 +180,11 @@ private fun EditorScreen(
     val exporter = remember(context) { MediaStoreSafeExporter(context.applicationContext) }
 
     val initialBaseDocument = remember(capture.capturedAtMillis) {
+        val shouldCropStatusBar = CaptureSettingsStore.getAutoCropStatusBar(context) &&
+                capture.source != CaptureSource.SYSTEM_SHARE &&
+                capture.statusBarHeightPx > 0
         capture.initialDocument ?: EditorDocument(
-            cropStatusBar = CaptureSettingsStore.getAutoCropStatusBar(context),
+            cropStatusBar = shouldCropStatusBar,
             items = emptyList()
         )
     }
@@ -328,7 +331,8 @@ private fun EditorScreen(
             val result = exporter.export(
                 original = bitmap,
                 document = docSnapshot,
-                statusBarHeightPx = capture.statusBarHeightPx
+                statusBarHeightPx = capture.statusBarHeightPx,
+                saveOriginal = CaptureSettingsStore.getSaveOriginalEnabled(context)
             )
             isSaving = false
             result.onSuccess { exportResult ->
@@ -356,7 +360,8 @@ private fun EditorScreen(
             val result = exporter.export(
                 original = bitmap,
                 document = docSnapshot,
-                statusBarHeightPx = capture.statusBarHeightPx
+                statusBarHeightPx = capture.statusBarHeightPx,
+                saveOriginal = CaptureSettingsStore.getSaveOriginalEnabled(context)
             )
             isSharing = false
             result.onSuccess { exportResult ->
