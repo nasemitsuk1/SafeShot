@@ -365,7 +365,10 @@ class LumaVeilGlRenderer(
         val entryDurSec = min(0.09f, phase1MinSec * 0.32f).coerceAtLeast(0.03f)
         val entryMix = smoothstep01(elapsedSec / entryDurSec)
 
-        if (revealStartElapsedSec < 0f && elapsedSec >= phase1MinSec && hasUploadedTarget) {
+        if (revealStartElapsedSec < 0f &&
+            elapsedSec >= phase1MinSec &&
+            (hasUploadedTarget || elapsedSec >= phase1MinSec + 1.6f)
+        ) {
             revealStartElapsedSec = elapsedSec
         }
 
@@ -887,7 +890,9 @@ class LumaVeilGlRenderer(
                 EGL14.eglDestroyContext(eglDisplay, eglContext)
                 eglContext = EGL14.EGL_NO_CONTEXT
             }
-            EGL14.eglTerminate(eglDisplay)
+            // Never call eglTerminate() on Android's process-wide EGL_DEFAULT_DISPLAY:
+            // terminating it tears down RedactionMistOverlay's concurrent GL context.
+            EGL14.eglReleaseThread()
             eglDisplay = EGL14.EGL_NO_DISPLAY
         }
     }

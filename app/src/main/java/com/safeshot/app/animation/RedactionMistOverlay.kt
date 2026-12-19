@@ -461,7 +461,8 @@ private class RedactionMistGlRenderer(
                 )
                 if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
                 if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
-                EGL14.eglTerminate(eglDisplay)
+                // Keep shared EGL_DEFAULT_DISPLAY alive for other active GL renderers.
+                EGL14.eglReleaseThread()
             }
         }
     }

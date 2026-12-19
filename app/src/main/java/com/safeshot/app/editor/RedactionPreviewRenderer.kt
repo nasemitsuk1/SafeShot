@@ -319,7 +319,8 @@ object RedactionPreviewRenderer {
                 )
                 if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
                 if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
-                EGL14.eglTerminate(eglDisplay)
+                // Never terminate shared EGL_DEFAULT_DISPLAY while EditorCanvas is live.
+                EGL14.eglReleaseThread()
             }
         }
     }

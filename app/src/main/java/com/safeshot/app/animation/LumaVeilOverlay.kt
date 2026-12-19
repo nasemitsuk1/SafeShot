@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.delay
 
 /**
  * Full-screen Compose wrapper around LumaVeilGlRenderer:
@@ -53,6 +54,7 @@ fun LumaVeilOverlay(
 
     var firstGlFrameReady by remember { mutableStateOf(false) }
     var glAnimDone by remember { mutableStateOf(false) }
+    var finishedDispatched by remember { mutableStateOf(false) }
     val overlayAlpha = remember { Animatable(1f) }
     val rawImageBitmap = remember(rawBitmap) { rawBitmap.asImageBitmap() }
 
@@ -68,9 +70,32 @@ fun LumaVeilOverlay(
         )
     }
 
+    fun finishOverlayOnce() {
+        if (finishedDispatched) return
+        finishedDispatched = true
+        latestOnBottomBarCue()
+        renderer.release()
+        latestOnFinished()
+    }
+
     LaunchedEffect(renderer, targetBitmap) {
         if (targetBitmap != null) {
             renderer.submitTargetBitmap(targetBitmap)
+        }
+    }
+
+    // Fail-safe watchdog: if SurfaceTexture never becomes available or GL stalls during a rapid
+    // screenshot / window transition, hand off cleanly instead of stranding the editor.
+    LaunchedEffect(renderer, totalDurationMs) {
+        delay(650L)
+        if (!firstGlFrameReady && !glAnimDone) {
+            glAnimDone = true
+            return@LaunchedEffect
+        }
+        val remainingMs = (totalDurationMs.coerceIn(450L, 3000L) + 1100L - 650L).coerceAtLeast(600L)
+        delay(remainingMs)
+        if (!glAnimDone) {
+            glAnimDone = true
         }
     }
 
@@ -80,8 +105,7 @@ fun LumaVeilOverlay(
                 targetValue = 0f,
                 animationSpec = tween(durationMillis = 85, easing = LinearOutSlowInEasing)
             )
-            renderer.release()
-            latestOnFinished()
+            finishOverlayOnce()
         }
     }
 
@@ -141,6 +165,9 @@ fun LumaVeilOverlay(
 
                         override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                             renderer.release()
+                            if (!glAnimDone) {
+                                glAnimDone = true
+                            }
                             return true
                         }
 

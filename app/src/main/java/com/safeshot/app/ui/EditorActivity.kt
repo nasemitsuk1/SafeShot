@@ -91,6 +91,7 @@ import com.safeshot.app.model.CaptureSource
 import com.safeshot.app.model.EditorDocument
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -324,6 +325,28 @@ private fun EditorScreen(
                     stiffness = Spring.StiffnessMediumLow
                 )
             )
+        }
+    }
+
+    // Hard watchdog: guarantees isPlayingVeil can never stay stuck true (which would keep
+    // RedactionMistOverlay paused on static-dot fallback and hide the floating toolbar).
+    LaunchedEffect(capture.capturedAtMillis, replayGeneration, isPlayingVeil) {
+        if (isPlayingVeil) {
+            delay(animDurationMs.coerceIn(450L, 3000L) + 1400L)
+            if (isPlayingVeil) {
+                isPlayingVeil = false
+                if (capsuleEntrance.value < 0.99f) {
+                    triggerCapsuleSpringEntrance()
+                }
+            }
+        }
+    }
+
+    // Self-healing toolbar guard: once the veil is inactive and layout insets are ready,
+    // ensure the floating capsule always springs into view even if a cue callback was dropped.
+    LaunchedEffect(capture.capturedAtMillis, replayGeneration, isPlayingVeil, initializedOffset) {
+        if (!isPlayingVeil && initializedOffset && capsuleEntrance.value < 0.99f) {
+            triggerCapsuleSpringEntrance()
         }
     }
 
