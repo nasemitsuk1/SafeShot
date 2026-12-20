@@ -16,6 +16,7 @@ import android.view.Display
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import com.safeshot.app.detection.PrivacyDetectorRegistry
 import com.safeshot.app.model.CaptureError
 import com.safeshot.app.model.CaptureResult
 import com.safeshot.app.model.CaptureSource
@@ -35,6 +36,7 @@ class SafeShotAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         _isRunning.value = true
+        PrivacyDetectorRegistry.ensureInitialized(applicationContext)
         registerAccessibilityShortcutCallback()
     }
 

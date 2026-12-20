@@ -72,6 +72,7 @@ import com.safeshot.app.animation.RedactionExportStyle
 import com.safeshot.app.capture.CaptureSessionStore
 import com.safeshot.app.capture.CaptureSettingsStore
 import com.safeshot.app.capture.SafeShotAccessibilityService
+import com.safeshot.app.detection.PrivacyDetectorRegistry
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -80,6 +81,7 @@ import kotlin.random.Random
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PrivacyDetectorRegistry.ensureInitialized(applicationContext)
         enableEdgeToEdge()
         setContent {
             SafeShotTheme {

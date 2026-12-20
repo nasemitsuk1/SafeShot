@@ -110,6 +110,7 @@ class EditorActivity : ComponentActivity() {
         }
 
         super.onCreate(savedInstanceState)
+        PrivacyDetectorRegistry.ensureInitialized(applicationContext)
         requestHighRefreshRate()
         enableEdgeToEdge()
         setContent {

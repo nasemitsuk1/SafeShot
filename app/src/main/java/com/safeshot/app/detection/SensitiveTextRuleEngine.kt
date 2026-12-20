@@ -162,7 +162,7 @@ object SensitiveTextRuleEngine {
      * Maps a character range [startIdx.endIdx] in line.text to the tightest bounding box
      * using ML Kit's symbol/element boxes, with proportional horizontal fallback if needed.
      */
-    private fun resolveSubRangeRect(
+    internal fun resolveSubRangeRect(
         line: Text.Line,
         startIdx: Int,
         endIdx: Int,

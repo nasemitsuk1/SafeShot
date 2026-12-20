@@ -39,6 +39,7 @@ data class RedactionItem(
 
 enum class RedactionSource {
     AUTO_REGEX,
+    AUTO_OCR,
     AUTO_VISION,
     MANUAL
 }

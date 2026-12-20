@@ -1,5 +1,6 @@
 package com.safeshot.app.detection
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.RectF
 import android.util.Log
@@ -35,6 +36,15 @@ import kotlin.math.min
  */
 class MlKitPrivacyDetector : PrivacyDetector {
 
+    @Volatile
+    private var onnxNerDetector: OnnxNerDetector? = null
+
+    fun attachContext(context: Context) {
+        val detector = OnnxNerDetector.getInstance(context.applicationContext)
+        onnxNerDetector = detector
+        detector.warmUpAsync()
+    }
+
     private val textRecognizer: TextRecognizer by lazy {
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
     }
@@ -68,7 +78,13 @@ class MlKitPrivacyDetector : PrivacyDetector {
         val ocrDeferred = async {
             runCatching {
                 val ocrText = textRecognizer.process(inputImage).awaitResult()
-                SensitiveTextRuleEngine.extractFromOcr(ocrText, imgW, imgH)
+                val regexItems = SensitiveTextRuleEngine.extractFromOcr(ocrText, imgW, imgH)
+                val nerItems = runCatching {
+                    onnxNerDetector?.extractFromOcr(ocrText, imgW, imgH).orEmpty()
+                }.onFailure { e ->
+                    Log.w(TAG, "ONNX NER extraction failed", e)
+                }.getOrDefault(emptyList())
+                regexItems + nerItems
             }.onFailure { e ->
                 Log.w(TAG, "ML Kit Chinese OCR failed", e)
             }.getOrDefault(emptyList())

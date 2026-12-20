@@ -14,6 +14,10 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0-phase0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     buildTypes {
@@ -59,4 +63,7 @@ dependencies {
     implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     implementation("com.google.mlkit:face-detection:16.1.7")
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
+
+    // Layer 4b: 100% offline ONNX Runtime for Chinese NER (CLUENER2020 INT8)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 }
