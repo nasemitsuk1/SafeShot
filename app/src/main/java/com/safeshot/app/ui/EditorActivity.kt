@@ -229,6 +229,9 @@ private fun EditorScreen(
     }
 
     var isPlayingVeil by remember(capture.capturedAtMillis) { mutableStateOf(animEnabled) }
+    // Unpause RedactionMistOverlay early (at onBottomBarCue, ~350ms before veil finishes) so the
+    // live GL honeycomb mist is already flowing smoothly underneath when LumaVeilOverlay dissolves.
+    var mistFlowActive by remember(capture.capturedAtMillis) { mutableStateOf(!animEnabled) }
     var targetPreviewBitmap by remember(capture.capturedAtMillis) { mutableStateOf<Bitmap?>(null) }
     val capsuleEntrance = remember(capture.capturedAtMillis) {
         Animatable(if (animEnabled) 0f else 1f)
@@ -261,6 +264,8 @@ private fun EditorScreen(
             )
         }
         targetPreviewBitmap = preparedBitmap
+        // Start live RedactionMistOverlay flow before Phase 2 Apparition opens its transparent window
+        mistFlowActive = true
     }
 
     var documentRevision by remember(capture.capturedAtMillis) { mutableIntStateOf(0) }
@@ -334,6 +339,7 @@ private fun EditorScreen(
         if (isPlayingVeil) {
             delay(animDurationMs.coerceIn(450L, 3000L) + 1400L)
             if (isPlayingVeil) {
+                mistFlowActive = true
                 isPlayingVeil = false
                 if (capsuleEntrance.value < 0.99f) {
                     triggerCapsuleSpringEntrance()
@@ -357,6 +363,7 @@ private fun EditorScreen(
             capsuleEntrance.snapTo(0f)
             targetPreviewBitmap = null
             replayGeneration += 1
+            mistFlowActive = false
             isPlayingVeil = true
         }
     }
@@ -436,7 +443,7 @@ private fun EditorScreen(
             statusBarHeightPx = capture.statusBarHeightPx,
             isPreviewSolid = false,
             isDarkTheme = sessionIsDark,
-            isVeilPlaying = isPlayingVeil,
+            isVeilPlaying = isPlayingVeil && !mistFlowActive,
             onSelectItem = { controller.selectItem(it) },
             onToggleItem = { controller.toggleItemEnabled(it) },
             onAddManualItem = { controller.addManualItem(it) },
@@ -452,8 +459,12 @@ private fun EditorScreen(
                     targetBitmap = targetPreviewBitmap,
                     useDarkVeil = sessionIsDark,
                     totalDurationMs = animDurationMs,
-                    onBottomBarCue = { triggerCapsuleSpringEntrance() },
+                    onBottomBarCue = {
+                        mistFlowActive = true
+                        triggerCapsuleSpringEntrance()
+                    },
                     onFinished = {
+                        mistFlowActive = true
                         isPlayingVeil = false
                         if (capsuleEntrance.value < 0.99f) {
                             triggerCapsuleSpringEntrance()

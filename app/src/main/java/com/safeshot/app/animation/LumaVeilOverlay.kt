@@ -103,7 +103,7 @@ fun LumaVeilOverlay(
         if (glAnimDone) {
             overlayAlpha.animateTo(
                 targetValue = 0f,
-                animationSpec = tween(durationMillis = 85, easing = LinearOutSlowInEasing)
+                animationSpec = tween(durationMillis = 45, easing = LinearOutSlowInEasing)
             )
             finishOverlayOnce()
         }

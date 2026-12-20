@@ -63,7 +63,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlin.math.roundToInt
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -73,8 +72,8 @@ import com.safeshot.app.animation.RedactionExportStyle
 import com.safeshot.app.capture.CaptureSessionStore
 import com.safeshot.app.capture.CaptureSettingsStore
 import com.safeshot.app.capture.SafeShotAccessibilityService
-import com.safeshot.app.model.CaptureSource
 import java.util.Locale
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.random.Random
 
@@ -93,12 +92,6 @@ class MainActivity : ComponentActivity() {
                     },
                     onRequestBatteryUnrestricted = {
                         requestIgnoreBatteryOptimizations()
-                    },
-                    onSelfTestCapture = {
-                        SafeShotAccessibilityService.instance?.requestCapture(
-                            source = CaptureSource.MANUAL_SELF_TEST,
-                            delayMs = 150L
-                        )
                     },
                     onLaunchAnimationSandbox = { preferDark ->
                         val sample = AnimationSandboxGenerator.buildSampleCapture(
@@ -175,7 +168,6 @@ private fun MainSetupScreen(
     onOpenAppDetails: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
-    onSelfTestCapture: () -> Unit,
     onLaunchAnimationSandbox: (Boolean) -> Unit
 ) {
     MaterialTheme(
@@ -186,7 +178,6 @@ private fun MainSetupScreen(
             onOpenAppDetails = onOpenAppDetails,
             onOpenAccessibilitySettings = onOpenAccessibilitySettings,
             onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
-            onSelfTestCapture = onSelfTestCapture,
             onLaunchAnimationSandbox = onLaunchAnimationSandbox
         )
     }
@@ -197,7 +188,6 @@ private fun MainSetupScreenContent(
     onOpenAppDetails: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
-    onSelfTestCapture: () -> Unit,
     onLaunchAnimationSandbox: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
@@ -207,7 +197,6 @@ private fun MainSetupScreenContent(
     val isServiceRunning by SafeShotAccessibilityService.isRunning.collectAsState()
 
     var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
-    var tileDelay by remember { mutableFloatStateOf(CaptureSettingsStore.getTileDelayMs(context).toFloat()) }
     var saveOriginal by remember { mutableStateOf(CaptureSettingsStore.getSaveOriginalEnabled(context)) }
     var exportStyle by remember { mutableStateOf(CaptureSettingsStore.getRedactionExportStyle(context)) }
     var autoCropStatusBar by remember { mutableStateOf(CaptureSettingsStore.getAutoCropStatusBar(context)) }
@@ -218,7 +207,6 @@ private fun MainSetupScreenContent(
     var showMenu by remember { mutableStateOf(false) }
     var showExportStyleDialog by remember { mutableStateOf(false) }
     var showThemeModeDialog by remember { mutableStateOf(false) }
-    var showTriggerGuideDialog by remember { mutableStateOf(false) }
     var showSetupDialog by remember { mutableStateOf(false) }
 
     val scrollState = rememberScrollState()
@@ -312,7 +300,7 @@ private fun MainSetupScreenContent(
                             fontWeight = FontWeight.Medium
                         )
                         Text(
-                            text = "For sideloaded APKs on Android 15+: open Step 1 -> menu (⋮) -> Allow restricted settings, then enable SafeShot in Step 2.",
+                            text = "For sideloaded APKs on Android 15+: open Step 1 -> menu (⋮) -> Allow restricted settings, then enable Safe Shot in Step 2.",
                             color = colors.textSecondary,
                             fontSize = 13.sp,
                             lineHeight = 18.sp
@@ -348,19 +336,12 @@ private fun MainSetupScreenContent(
                 }
             }
 
-            // Group 1: Screenshots (Nice Shot structure)
+            // Group 1: Screenshots (Native One UI 9 blue-subtitle choice + switch rows)
             OneUiSectionHeader(title = "Screenshots")
             OneUiGroupCard {
-                OneUiActionRow(
+                OneUiChoiceRow(
                     title = "Redaction style",
-                    subtitle = when (exportStyle) {
-                        RedactionExportStyle.MATCH_LUMAVEIL ->
-                            "Static frosted mist synced to session theme."
-                        RedactionExportStyle.CLASSIC_BLACK ->
-                            "Sharp-corner pure black (#000000) bars."
-                    },
-                    valueText = exportStyle.displayName,
-                    showChevron = false,
+                    selectedValue = exportStyle.displayName,
                     onClick = { showExportStyleDialog = true }
                 )
                 OneUiInsetDivider()
@@ -389,13 +370,14 @@ private fun MainSetupScreenContent(
                 )
             }
 
-            // Group 2: LumaVeil transition
+            // Group 2: LumaVeil transition (Eye comfort shield split-switch + native pill slider)
             OneUiSectionHeader(title = "LumaVeil transition")
             OneUiGroupCard {
-                OneUiSwitchRow(
+                OneUiSplitSwitchRow(
                     title = "Transition effect",
-                    subtitle = "Syncs transition veil, redaction mist, brackets and toolbar.",
+                    valueSubtitle = if (animEnabled) animThemeMode.displayName else "Off",
                     checked = animEnabled,
+                    onBodyClick = { showThemeModeDialog = true },
                     onCheckedChange = { enabled ->
                         animEnabled = enabled
                         CaptureSettingsStore.setAnimationEnabled(context, enabled)
@@ -412,15 +394,6 @@ private fun MainSetupScreenContent(
                     onValueChangeFinished = {
                         CaptureSettingsStore.setAnimationDurationMs(context, animDurationMs.roundToLong())
                     }
-                )
-                OneUiInsetDivider()
-                OneUiActionRow(
-                    title = "Theme mode",
-                    subtitle = "Light and dark polarity used during the transition.",
-                    valueText = animThemeMode.displayName,
-                    showChevron = false,
-                    enabled = animEnabled,
-                    onClick = { showThemeModeDialog = true }
                 )
                 OneUiInsetDivider()
                 OneUiActionRow(
@@ -443,26 +416,9 @@ private fun MainSetupScreenContent(
                 )
             }
 
-            // Group 3: Triggers & background
-            OneUiSectionHeader(title = "Triggers & background")
+            // Group 3: Background keep-alive
+            OneUiSectionHeader(title = "Background")
             OneUiGroupCard {
-                OneUiSliderRow(
-                    title = "Quick Settings delay",
-                    valueLabel = "${tileDelay.roundToLong()} ms",
-                    value = tileDelay,
-                    valueRange = 200f..750f,
-                    onValueChange = { tileDelay = it },
-                    onValueChangeFinished = {
-                        CaptureSettingsStore.setTileDelayMs(context, tileDelay.roundToLong())
-                    }
-                )
-                OneUiInsetDivider()
-                OneUiActionRow(
-                    title = "Trigger methods",
-                    subtitle = "Side + Volume Up, Quick Settings tile, or System Share.",
-                    onClick = { showTriggerGuideDialog = true }
-                )
-                OneUiInsetDivider()
                 OneUiActionRow(
                     title = "Background keep-alive",
                     subtitle = if (batteryExempt) {
@@ -479,14 +435,6 @@ private fun MainSetupScreenContent(
                         }
                     }
                 )
-                if (isServiceRunning) {
-                    OneUiInsetDivider()
-                    OneUiActionRow(
-                        title = "Test capture now",
-                        subtitle = "Run a 150 ms self-test capture using the active service.",
-                        onClick = onSelfTestCapture
-                    )
-                }
             }
 
             Spacer(modifier = Modifier.height(72.dp))
@@ -533,15 +481,6 @@ private fun MainSetupScreenContent(
                     onDismissRequest = { showMenu = false },
                     containerColor = colors.card
                 ) {
-                    if (isServiceRunning) {
-                        DropdownMenuItem(
-                            text = { Text("Test capture now", color = colors.textPrimary) },
-                            onClick = {
-                                showMenu = false
-                                onSelfTestCapture()
-                            }
-                        )
-                    }
                     DropdownMenuItem(
                         text = { Text("App info & permissions", color = colors.textPrimary) },
                         onClick = {
@@ -554,13 +493,6 @@ private fun MainSetupScreenContent(
                         onClick = {
                             showMenu = false
                             onOpenAccessibilitySettings()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Trigger methods", color = colors.textPrimary) },
-                        onClick = {
-                            showMenu = false
-                            showTriggerGuideDialog = true
                         }
                     )
                 }
@@ -592,49 +524,25 @@ private fun MainSetupScreenContent(
 
     if (showThemeModeDialog) {
         OneUiSingleChoiceDialog(
-            title = "Theme mode",
+            title = "Transition theme mode",
             options = LumaVeilThemeMode.entries,
             selected = animThemeMode,
             labelOf = { it.displayName },
             onSelect = { mode ->
                 animThemeMode = mode
                 CaptureSettingsStore.setAnimationThemeMode(context, mode)
+                if (!animEnabled) {
+                    animEnabled = true
+                    CaptureSettingsStore.setAnimationEnabled(context, true)
+                }
             },
             onDismiss = { showThemeModeDialog = false }
         )
     }
 
-    if (showTriggerGuideDialog) {
-        OneUiBottomDialog(
-            title = "Trigger methods",
-            dismissText = "Close",
-            onDismiss = { showTriggerGuideDialog = false }
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                TriggerStepItem(
-                    title = "1. Side + Volume Up (Recommended)",
-                    detail = "Accessibility -> Installed apps -> SafeShot Capture Service -> SafeShot shortcut -> Press Side and Volume up buttons."
-                )
-                TriggerStepItem(
-                    title = "2. Quick Settings Tile",
-                    detail = "Pull down Quick Panel -> Edit -> Add SafeShot."
-                )
-                TriggerStepItem(
-                    title = "3. System Share (No Accessibility)",
-                    detail = "Take a regular screenshot -> tap Share -> Redact with SafeShot."
-                )
-            }
-        }
-    }
-
     if (showSetupDialog) {
         OneUiBottomDialog(
-            title = "Enable SafeShot service",
+            title = "Enable Safe Shot service",
             dismissText = "Close",
             onDismiss = { showSetupDialog = false }
         ) {
@@ -645,13 +553,13 @@ private fun MainSetupScreenContent(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "For sideloaded APKs on Android 15+, tap Step 1, open the top-right menu (⋮) -> Allow restricted settings, then tap Step 2 to enable SafeShot.",
+                    text = "For sideloaded APKs on Android 15+, tap Step 1, open the top-right menu (⋮) -> Allow restricted settings, then tap Step 2 to enable Safe Shot.",
                     color = colors.textSecondary,
                     fontSize = 13.sp,
                     lineHeight = 19.sp
                 )
                 Text(
-                    text = "Tip: Also add SafeShot under Settings -> Battery -> Background usage limits -> Never auto sleeping apps.",
+                    text = "Tip: Also add Safe Shot under Settings -> Battery -> Background usage limits -> Never auto sleeping apps.",
                     color = colors.textSecondary,
                     fontSize = 12.sp,
                     lineHeight = 17.sp
@@ -691,24 +599,5 @@ private fun MainSetupScreenContent(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun TriggerStepItem(title: String, detail: String) {
-    val colors = LocalOneUiColors.current
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            text = title,
-            color = colors.textPrimary,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Medium
-        )
-        Text(
-            text = detail,
-            color = colors.textSecondary,
-            fontSize = 13.sp,
-            lineHeight = 18.sp
-        )
     }
 }

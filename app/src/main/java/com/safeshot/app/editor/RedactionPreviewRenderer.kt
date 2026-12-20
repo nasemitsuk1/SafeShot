@@ -467,20 +467,43 @@ object RedactionPreviewRenderer {
         }
         canvas.drawRect(rect, puff2Paint)
 
-        val areaDp = (w / density) * (h / density)
-        val dotCount = (areaDp / 42f).toInt().coerceIn(18, 160)
+        // Fast CPU 18° rotated honeycomb lattice matching V2 RedactionMistOverlay (zero GPU stall)
         val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        for (i in 0 until dotCount) {
-            val px = rect.left + rng.nextFloat() * w
-            val py = rect.top + rng.nextFloat() * h
-            val r = (0.55f + rng.nextFloat() * 1.15f) * density
-            val alpha = if (isDarkTheme) (28 + rng.nextInt(72)) else (45 + rng.nextInt(110))
-            dotPaint.color = if (isDarkTheme) {
-                Color.argb(alpha, 224, 234, 250)
-            } else {
-                if (i % 3 == 0) Color.argb(alpha, 148, 163, 184) else Color.argb(alpha, 255, 255, 255)
+        val step = (5.4f * density).coerceIn(5.5f, 20f)
+        val rowStep = step * 0.8660254f
+        val dotR = (step * 0.23f).coerceAtLeast(1.1f)
+        val cosA = 0.9510565f // cos(18°)
+        val sinA = 0.3090170f // sin(18°)
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        val diag = kotlin.math.hypot(w.toDouble(), h.toDouble()).toFloat() * 0.55f
+        val cols = (diag / step).toInt() + 1
+        val rows = (diag / rowStep).toInt() + 1
+
+        for (ry in -rows..rows) {
+            val rowOffset = if ((ry and 1) != 0) step * 0.5f else 0f
+            val ly = ry * rowStep
+            for (rx in -cols..cols) {
+                val lx = rx * step + rowOffset
+                val px = cx + lx * cosA - ly * sinA
+                val py = cy + lx * sinA + ly * cosA
+                if (px < rect.left - dotR || px > rect.right + dotR ||
+                    py < rect.top - dotR || py > rect.bottom + dotR
+                ) continue
+
+                val wave = 0.5f + 0.5f * kotlin.math.sin(((px - rect.left) * 0.022f + (py - rect.top) * 0.032f + seed).toDouble()).toFloat()
+                val alpha = if (isDarkTheme) {
+                    (28 + (wave * 78f).toInt()).coerceIn(22, 118)
+                } else {
+                    (36 + (wave * 90f).toInt()).coerceIn(30, 138)
+                }
+                dotPaint.color = if (isDarkTheme) {
+                    Color.argb(alpha, 214, 226, 248)
+                } else {
+                    Color.argb(alpha, 255, 255, 255)
+                }
+                canvas.drawCircle(px, py, dotR * (0.78f + 0.30f * wave), dotPaint)
             }
-            canvas.drawCircle(px, py, r, dotPaint)
         }
 
         canvas.restoreToCount(saveCount)

@@ -728,7 +728,10 @@ class LumaVeilGlRenderer(
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
+        GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glViewport(0, 0, viewportWidth, viewportHeight)
+        GLES30.glClearColor(0f, 0f, 0f, 0f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
         prog.use()
         GLES30.glBindVertexArray(quadVao)

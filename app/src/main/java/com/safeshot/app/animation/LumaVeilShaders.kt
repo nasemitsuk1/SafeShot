@@ -1022,7 +1022,17 @@ void main() {
   vec3 targetInside = mix(u_insideBaseColor, photoRevealInside, loaderToRev);
   vec3 targetOutside = insideFitBox ? texture(u_photoTexture, rawPhotoUv).rgb : u_bgColor;
   vec3 composedRGB = mix(targetOutside, targetInside, squareMask);
-  FragColor = vec4(clamp(composedRGB + triangularDither2(stageFragCoord), 0.0, 1.0), 1.0);
+  // True transparent Apparition cutout: once the expanding wave crest, veil, and honeycomb
+  // pockets have passed a pixel, smoothly drop overlay alpha to 0.0 (premultiplied) so the
+  // live 120fps flowing RedactionMistOverlay underneath shines through immediately with zero pop.
+  float effectCover = max(
+    max(veil, clamp(procLuma * 2.2, 0.0, 1.0)),
+    clamp(pWeight * dotTailFade * 1.4, 0.0, 1.0)
+  );
+  float revealCutout = smoothstep(0.015, 0.22, effectCover);
+  float overlayAlpha = mix(1.0, revealCutout, smoothstep(0.08, 0.22, revP));
+  vec3 finalRgb = clamp(composedRGB + triangularDither2(stageFragCoord), 0.0, 1.0);
+  FragColor = vec4(finalRgb * overlayAlpha, overlayAlpha);
 #endif
 }
 """

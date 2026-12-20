@@ -359,8 +359,12 @@ private class RedactionMistGlRenderer(
                 var doClearOnly = false
                 var shouldStop = false
 
+                var isPrewarmFrame = false
                 synchronized(lock) {
-                    while (running && (latestPaused || (latestBoxes.isEmpty() && !needsClearFrame))) {
+                    while (running) {
+                        val canPrewarm = latestPaused && !firstFrameNotified && latestBoxes.isNotEmpty()
+                        val canRenderActive = !latestPaused && (latestBoxes.isNotEmpty() || needsClearFrame)
+                        if (canPrewarm || canRenderActive) break
                         try {
                             lock.wait(250L)
                         } catch (_: InterruptedException) {
@@ -376,7 +380,8 @@ private class RedactionMistGlRenderer(
                         boxes = latestBoxes
                         isDark = latestIsDark
                         paused = latestPaused
-                        doClearOnly = boxes.isEmpty() && needsClearFrame
+                        isPrewarmFrame = paused && !firstFrameNotified && boxes.isNotEmpty()
+                        doClearOnly = !isPrewarmFrame && boxes.isEmpty() && needsClearFrame
                         if (doClearOnly) {
                             needsClearFrame = false
                         }
@@ -384,7 +389,7 @@ private class RedactionMistGlRenderer(
                 }
 
                 if (shouldStop) break
-                if (paused) continue
+                if (paused && !isPrewarmFrame) continue
 
                 GLES30.glViewport(0, 0, w, h)
                 GLES30.glDisable(GLES30.GL_DEPTH_TEST)
