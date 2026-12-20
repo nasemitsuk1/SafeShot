@@ -25,14 +25,10 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -588,7 +584,7 @@ fun EditorCanvas(
                         size = Size(sr.width(), sr.height()),
                         cornerRadius = CornerRadius(cornerR, cornerR)
                     )
-                    drawMinimalCornerBrackets(
+                    drawDelicateGlassBorder(
                         sr = sr,
                         isSelected = true,
                         isDarkTheme = isDarkTheme,
@@ -685,7 +681,7 @@ private fun DrawScope.drawRedactionChrome(
     }
 
     if (bracketAlpha > 0.01f) {
-        drawMinimalCornerBrackets(
+        drawDelicateGlassBorder(
             sr = sr,
             isSelected = isSelected,
             isDarkTheme = isDarkTheme,
@@ -695,90 +691,64 @@ private fun DrawScope.drawRedactionChrome(
 }
 
 /**
- * Minimalist rounded L-shaped viewfinder corner brackets with soft floating shadow.
+ * Delicate dual-layer frosted-glass rim flush with the redaction box and its rounded corners.
+ * Replaces corner brackets with a subtle inner specular highlight + hair-thin contrast rim
+ * tuned separately for Light and Dark themes so dense blocks stay clean and legible.
  */
-private fun DrawScope.drawMinimalCornerBrackets(
+private fun DrawScope.drawDelicateGlassBorder(
     sr: RectF,
     isSelected: Boolean,
     isDarkTheme: Boolean,
     alpha: Float
 ) {
-    val outset = (if (isSelected) 4.0.dp else 3.0.dp).toPx()
-    val left = sr.left - outset
-    val top = sr.top - outset
-    val right = sr.right + outset
-    val bottom = sr.bottom + outset
+    val w = sr.width()
+    val h = sr.height()
+    if (w <= 1f || h <= 1f) return
 
-    val armLen = (min(sr.width(), sr.height()) * 0.26f)
-        .coerceIn(9.dp.toPx(), 16.dp.toPx())
-    val cornerR = (4.0.dp.toPx()).coerceAtMost(armLen * 0.45f)
-    val strokeW = (if (isSelected) 2.7.dp else 2.2.dp).toPx()
+    val cornerR = (min(w, h) * 0.24f).coerceIn(4.dp.toPx(), 14.dp.toPx())
 
-    val bracketPath = Path().apply {
-        moveTo(left, top + armLen)
-        lineTo(left, top + cornerR)
-        quadraticTo(left, top, left + cornerR, top)
-        lineTo(left + armLen, top)
+    // 1. Inner 1dp specular highlight stroke (strictly inside sr, hugging the mist edge)
+    val innerStrokeW = 1.0.dp.toPx()
+    val innerInset = innerStrokeW * 0.5f
+    val innerW = (w - innerStrokeW).coerceAtLeast(0f)
+    val innerH = (h - innerStrokeW).coerceAtLeast(0f)
+    val innerCornerR = (cornerR - innerInset).coerceAtLeast(0f)
 
-        moveTo(right - armLen, top)
-        lineTo(right - cornerR, top)
-        quadraticTo(right, top, right, top + cornerR)
-        lineTo(right, top + armLen)
-
-        moveTo(left, bottom - armLen)
-        lineTo(left, bottom - cornerR)
-        quadraticTo(left, bottom, left + cornerR, bottom)
-        lineTo(left + armLen, bottom)
-
-        moveTo(right - armLen, bottom)
-        lineTo(right - cornerR, bottom)
-        quadraticTo(right, bottom, right, bottom - cornerR)
-        lineTo(right, bottom - armLen)
-    }
-
-    val shadowColor = if (isDarkTheme) {
-        Color(0x99000000).copy(alpha = 0.62f * alpha)
+    val innerColor = if (isDarkTheme) {
+        // Dark mode: gentle frosted rim so it frames the dark mist without harsh glare
+        val baseAlpha = if (isSelected) 0.40f else 0.24f
+        Color.White.copy(alpha = baseAlpha * alpha)
     } else {
-        Color(0xFF0F172A).copy(alpha = 0.28f * alpha)
+        // Light mode: 1dp #B3FFFFFF (70% pure white) inner bevel lifting edge depth
+        val baseAlpha = if (isSelected) 0.82f else 0.70f
+        Color.White.copy(alpha = baseAlpha * alpha)
     }
 
-    val mainColor = when {
-        isSelected -> Color.White.copy(alpha = alpha)
-        isDarkTheme -> Color(0xFFF1F5F9).copy(alpha = 0.90f * alpha)
-        else -> Color.White.copy(alpha = 0.96f * alpha)
+    drawRoundRect(
+        color = innerColor,
+        topLeft = Offset(sr.left + innerInset, sr.top + innerInset),
+        size = Size(innerW, innerH),
+        cornerRadius = CornerRadius(innerCornerR, innerCornerR),
+        style = Stroke(width = innerStrokeW)
+    )
+
+    // 2. Hair-thin outer contrast rim so the glass edge stays subtly defined on any background
+    val outerStrokeW = (if (isSelected) 1.0.dp else 0.6.dp).toPx()
+    val outerOutset = outerStrokeW * 0.5f
+    val outerCornerR = cornerR + outerOutset
+
+    val outerColor = when {
+        isSelected && isDarkTheme -> Color(0xFF3979FF).copy(alpha = 0.34f * alpha)
+        isSelected -> Color(0xFF357AFF).copy(alpha = 0.35f * alpha)
+        isDarkTheme -> Color.Black.copy(alpha = 0.32f * alpha)
+        else -> Color(0xFF0F172A).copy(alpha = 0.13f * alpha)
     }
 
-    translate(left = 0f, top = 0.9.dp.toPx()) {
-        drawPath(
-            path = bracketPath,
-            color = shadowColor,
-            style = Stroke(
-                width = strokeW + 2.0.dp.toPx(),
-                cap = StrokeCap.Round,
-                join = StrokeJoin.Round
-            )
-        )
-    }
-
-    if (!isDarkTheme) {
-        drawPath(
-            path = bracketPath,
-            color = Color(0xFF334155).copy(alpha = 0.18f * alpha),
-            style = Stroke(
-                width = strokeW + 1.0.dp.toPx(),
-                cap = StrokeCap.Round,
-                join = StrokeJoin.Round
-            )
-        )
-    }
-
-    drawPath(
-        path = bracketPath,
-        color = mainColor,
-        style = Stroke(
-            width = strokeW,
-            cap = StrokeCap.Round,
-            join = StrokeJoin.Round
-        )
+    drawRoundRect(
+        color = outerColor,
+        topLeft = Offset(sr.left - outerOutset, sr.top - outerOutset),
+        size = Size(w + outerStrokeW, h + outerStrokeW),
+        cornerRadius = CornerRadius(outerCornerR, outerCornerR),
+        style = Stroke(width = outerStrokeW)
     )
 }

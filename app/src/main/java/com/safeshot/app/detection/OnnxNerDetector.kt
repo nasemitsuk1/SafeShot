@@ -19,7 +19,6 @@ import java.io.InputStreamReader
 import java.nio.LongBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.exp
-import kotlin.math.max
 
 /**
  * Layer 4b offline Chinese NER detector backed by ONNX Runtime and a quantized
@@ -102,8 +101,6 @@ class OnnxNerDetector private constructor(
         val loaded = getOrLoadRuntime() ?: return emptyList()
 
         val statusBarCutoffY = imageHeight * STATUS_BAR_CUTOFF_RATIO
-        val padX = max(4f, imageWidth * 0.004f)
-        val padY = max(3f, imageHeight * 0.002f)
 
         val eligibleLines = mutableListOf<Text.Line>()
         for (block in ocrText.textBlocks) {
@@ -154,9 +151,7 @@ class OnnxNerDetector private constructor(
                     startIdx = startCharIdx,
                     endIdx = endCharIdx,
                     imageWidth = imageWidth,
-                    imageHeight = imageHeight,
-                    padX = padX,
-                    padY = padY
+                    imageHeight = imageHeight
                 ) ?: continue
 
                 results.add(

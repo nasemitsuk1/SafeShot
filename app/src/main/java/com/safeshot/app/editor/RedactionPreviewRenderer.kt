@@ -78,16 +78,15 @@ object RedactionPreviewRenderer {
             isAntiAlias = false
         }
 
-        val edgePadPx = (outW * 0.004f).coerceAtLeast(4f)
         val approxDensity = (outW / 360f).coerceIn(1.5f, 4.5f)
 
         if (exportStyle == RedactionExportStyle.CLASSIC_BLACK) {
             document.items.forEach { item ->
                 if (!item.isEnabled) return@forEach
-                val left = (item.bounds.left - edgePadPx).coerceIn(0f, outW.toFloat())
-                val top = (item.bounds.top - cropTop - edgePadPx).coerceIn(0f, outH.toFloat())
-                val right = (item.bounds.right + edgePadPx).coerceIn(0f, outW.toFloat())
-                val bottom = (item.bounds.bottom - cropTop + edgePadPx).coerceIn(0f, outH.toFloat())
+                val left = item.bounds.left.coerceIn(0f, outW.toFloat())
+                val top = (item.bounds.top - cropTop).coerceIn(0f, outH.toFloat())
+                val right = item.bounds.right.coerceIn(0f, outW.toFloat())
+                val bottom = (item.bounds.bottom - cropTop).coerceIn(0f, outH.toFloat())
                 if (right > left && bottom > top) {
                     canvas.drawRect(left, top, right, bottom, blackPaint)
                 }
@@ -97,10 +96,10 @@ object RedactionPreviewRenderer {
 
         val boxes = document.items.mapNotNull { item ->
             if (!item.isEnabled) return@mapNotNull null
-            val left = (item.bounds.left - edgePadPx).coerceIn(0f, outW.toFloat())
-            val top = (item.bounds.top - cropTop - edgePadPx).coerceIn(0f, outH.toFloat())
-            val right = (item.bounds.right + edgePadPx).coerceIn(0f, outW.toFloat())
-            val bottom = (item.bounds.bottom - cropTop + edgePadPx).coerceIn(0f, outH.toFloat())
+            val left = item.bounds.left.coerceIn(0f, outW.toFloat())
+            val top = (item.bounds.top - cropTop).coerceIn(0f, outH.toFloat())
+            val right = item.bounds.right.coerceIn(0f, outW.toFloat())
+            val bottom = (item.bounds.bottom - cropTop).coerceIn(0f, outH.toFloat())
             if (right <= left || bottom <= top) return@mapNotNull null
 
             val minHalf = min((right - left) * 0.5f, (bottom - top) * 0.5f)

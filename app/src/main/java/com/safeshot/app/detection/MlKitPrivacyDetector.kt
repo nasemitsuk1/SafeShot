@@ -84,7 +84,8 @@ class MlKitPrivacyDetector : PrivacyDetector {
                 }.onFailure { e ->
                     Log.w(TAG, "ONNX NER extraction failed", e)
                 }.getOrDefault(emptyList())
-                regexItems + nerItems
+                val dedupedOcr = deduplicateOverlapping(regexItems + nerItems)
+                expandAndSeparateOcrItems(dedupedOcr, imgW, imgH)
             }.onFailure { e ->
                 Log.w(TAG, "ML Kit Chinese OCR failed", e)
             }.getOrDefault(emptyList())
@@ -146,6 +147,63 @@ class MlKitPrivacyDetector : PrivacyDetector {
 
         val combined = ocrDeferred.await() + faceDeferred.await() + barcodeDeferred.await()
         deduplicateOverlapping(combined)
+    }
+
+    /**
+     * Applies uniform dp-scaled padding (3.5dp horizontal, 2.0dp vertical) to OCR text boxes
+     * while preserving at least a 2.0dp vertical breathing gap between stacked lines without
+     * ever shrinking inside a box's raw glyph bounds.
+     */
+    private fun expandAndSeparateOcrItems(
+        rawItems: List<RedactionItem>,
+        imgW: Int,
+        imgH: Int
+    ): List<RedactionItem> {
+        if (rawItems.isEmpty()) return rawItems
+
+        val density = (imgW / 360f).coerceIn(1.5f, 4.5f)
+        val padX = 3.5f * density
+        val padY = 2.0f * density
+        val minGapY = 2.0f * density
+        val maxW = imgW.toFloat()
+        val maxH = imgH.toFloat()
+
+        val expanded = rawItems.map { item ->
+            val r = item.bounds
+            RectF(
+                (r.left - padX).coerceIn(0f, maxW),
+                (r.top - padY).coerceIn(0f, maxH),
+                (r.right + padX).coerceIn(0f, maxW),
+                (r.bottom + padY).coerceIn(0f, maxH)
+            )
+        }
+
+        val order = rawItems.indices.sortedBy { rawItems[it].bounds.top }
+        for (idxPos in order.indices) {
+            val i = order[idxPos]
+            val rawA = rawItems[i].bounds
+            val expA = expanded[i]
+            for (nextPos in (idxPos + 1) until order.size) {
+                val j = order[nextPos]
+                val rawB = rawItems[j].bounds
+                if (rawB.top - padY >= expA.bottom + minGapY) break
+                if (rawB.top < rawA.centerY()) continue
+
+                val expB = expanded[j]
+                if (expA.right <= expB.left || expB.right <= expA.left) continue
+
+                if (expB.top - expA.bottom < minGapY) {
+                    val mid = (rawA.bottom + rawB.top) * 0.5f
+                    val halfGap = minGapY * 0.5f
+                    expA.bottom = min(expA.bottom, max(rawA.bottom, mid - halfGap))
+                    expB.top = max(expB.top, min(rawB.top, mid + halfGap))
+                }
+            }
+        }
+
+        return rawItems.mapIndexed { idx, item ->
+            item.copy(bounds = expanded[idx])
+        }
     }
 
     /**
