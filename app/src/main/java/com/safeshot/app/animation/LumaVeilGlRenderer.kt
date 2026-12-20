@@ -9,6 +9,7 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES30
 import android.opengl.GLUtils
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -17,6 +18,8 @@ import android.view.Choreographer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.floor
@@ -36,6 +39,7 @@ class LumaVeilGlRenderer(
     private val preset: LumaVeilPreset,
     private val totalDurationMs: Long,
     private val onFirstFrameRendered: () -> Unit,
+    private val onPhase2Start: () -> Unit = {},
     private val onBottomBarCue: () -> Unit,
     private val onAnimationComplete: () -> Unit
 ) {
@@ -65,6 +69,7 @@ class LumaVeilGlRenderer(
     private var targetPhotoTex = 0
     private var hasUploadedTarget = false
     private var needsBlurBake = false
+    private var hasBakedBlurOnce = false
     private var photoAspect = 1f
 
     private var fieldLutFbo: GlRenderTarget? = null
@@ -86,6 +91,7 @@ class LumaVeilGlRenderer(
     private var revealStartElapsedSec = -1f
     private var lastBakedRevealProgress = -1f
     private var notifiedFirstFrame = false
+    private var notifiedPhase2Start = false
     private var notifiedBottomBar = false
     private var notifiedComplete = false
     private var completed = false
@@ -130,7 +136,12 @@ class LumaVeilGlRenderer(
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "LumaVeil GL init failed; falling back to direct editor handoff", t)
+                choreographer?.removeFrameCallback(frameCallback)
+                choreographer = null
+                runCatching { destroyGlResources() }
+                runCatching { destroyEgl() }
                 notifyFirstFrameOnce()
+                notifyPhase2StartOnce()
                 notifyBottomBarOnce()
                 notifyCompleteOnce()
             }
@@ -159,17 +170,29 @@ class LumaVeilGlRenderer(
         released = true
         val handler = glHandler
         val thread = glThread
-        if (handler != null && thread != null) {
-            handler.post {
-                choreographer?.removeFrameCallback(frameCallback)
-                choreographer = null
-                destroyGlResources()
-                destroyEgl()
-                thread.quitSafely()
-            }
-        }
         glHandler = null
         glThread = null
+        if (handler != null && thread != null) {
+            val doneLatch = CountDownLatch(1)
+            val posted = handler.post {
+                try {
+                    choreographer?.removeFrameCallback(frameCallback)
+                    choreographer = null
+                    destroyGlResources()
+                    destroyEgl()
+                } finally {
+                    doneLatch.countDown()
+                    thread.quitSafely()
+                }
+            }
+            // Wait briefly for EGL surface teardown before TextureView destroys its SurfaceTexture
+            if (posted && Thread.currentThread() !== thread) {
+                try {
+                    doneLatch.await(300L, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                }
+            }
+        }
     }
 
     private fun initEgl(surfaceTexture: SurfaceTexture) {
@@ -338,8 +361,9 @@ class LumaVeilGlRenderer(
         pendingTargetBitmap = null
 
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, targetPhotoTex)
-        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+        val uploaded = uploadBitmapToBoundTexture(bmp)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        if (!uploaded) return
 
         photoAspect = bmp.width.toFloat() / max(1, bmp.height).toFloat()
         hasUploadedTarget = true
@@ -370,6 +394,7 @@ class LumaVeilGlRenderer(
             (hasUploadedTarget || elapsedSec >= phase1MinSec + 1.6f)
         ) {
             revealStartElapsedSec = elapsedSec
+            notifyPhase2StartOnce()
         }
 
         val loaderGain: Float
@@ -417,7 +442,7 @@ class LumaVeilGlRenderer(
 
         val boxW = stageW * drawWFraction
         val boxH = stageH * drawHFraction
-        val boxAspect = (boxW / max(1f, boxH)).coerceAtLeast(0.2f)
+        val boxAspect = (boxW / max(1f, boxH)).coerceAtLeast(0.05f)
 
         val halfSpanX = stageW * 0.05f + 4.0f
         val halfSpanY = stageH * 0.05f + 4.0f
@@ -433,9 +458,11 @@ class LumaVeilGlRenderer(
                 preset.insideBaseColor[1] * 0.587f +
                 preset.insideBaseColor[2] * 0.114f) > 0.5f
 
-        // Pass 1: 3-iteration (6-pass H/V) separable Gaussian blur + center-weighted luma bake (once per target bitmap)
-        if (isApparition && needsBlurBake) {
+        // Pass 1: 3-iteration (6-pass H/V) separable Gaussian blur + center-weighted luma bake
+        // Also guarantees baking from rawPhotoTex if Phase 2 starts via target-bitmap timeout fallback.
+        if (isApparition && (needsBlurBake || !hasBakedBlurOnce)) {
             needsBlurBake = false
+            hasBakedBlurOnce = true
             bakeBlurredLumaTexture()
         }
 
@@ -511,7 +538,7 @@ class LumaVeilGlRenderer(
         prog.setVec2("u_lumaCenterGradient", 0.54f, 1.0f)
         GLES30.glViewport(0, 0, fboA.width, fboA.height)
 
-        var inputTex = targetPhotoTex
+        var inputTex = if (hasUploadedTarget) targetPhotoTex else rawPhotoTex
         for (iter in 0 until 3) {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboA.fboId)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, inputTex)
@@ -812,6 +839,12 @@ class LumaVeilGlRenderer(
         mainHandler.post { onFirstFrameRendered() }
     }
 
+    private fun notifyPhase2StartOnce() {
+        if (notifiedPhase2Start) return
+        notifiedPhase2Start = true
+        mainHandler.post { onPhase2Start() }
+    }
+
     private fun notifyBottomBarOnce() {
         if (notifiedBottomBar) return
         notifiedBottomBar = true
@@ -833,9 +866,35 @@ class LumaVeilGlRenderer(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+        if (!uploadBitmapToBoundTexture(bitmap)) {
+            val fallback = ByteBuffer.allocateDirect(4).put(byteArrayOf(0, 0, 0, -1)).apply { position(0) }
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, 1, 1, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, fallback
+            )
+        }
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         return texId
+    }
+
+    private fun uploadBitmapToBoundTexture(bitmap: Bitmap): Boolean {
+        if (bitmap.isRecycled) return false
+        val uploadBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            bitmap.config == Bitmap.Config.HARDWARE
+        ) {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            bitmap
+        } ?: return false
+        if (uploadBmp.isRecycled) return false
+        return try {
+            GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, uploadBmp, 0)
+            true
+        } finally {
+            if (uploadBmp !== bitmap && !uploadBmp.isRecycled) {
+                uploadBmp.recycle()
+            }
+        }
     }
 
     private fun destroyGlResources() {

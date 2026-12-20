@@ -130,7 +130,7 @@ void main() {
   float fBand = clamp(u_scanBandFeather, 0.0, 1.0);
   float dNorm = abs(delta) / max(0.001, sideWidth);
 
-  float crispBand = pow(smoothstep(1.0, 0.0, dNorm), 1.18);
+  float crispBand = pow(1.0 - smoothstep(0.0, 1.0, dNorm), 1.18);
   float gaussSigma = 0.52 + 1.05 * fBand;
   float softBell = exp(-0.5 * (dNorm / gaussSigma) * (dNorm / gaussSigma));
   float wideSkirt = exp(-0.5 * pow(dNorm / (1.15 + 2.0 * fBand), 2.0)) * (0.45 * fBand);
@@ -139,8 +139,8 @@ void main() {
 
   float veilOpacity = 1.0 - smoothstep(0.24, 0.98, progress);
   float vfm = 1.0 + 1.15 * fBand;
-  float spatialVeil = smoothstep(scanPos + 0.14 * vfm, scanPos - 0.18 * vfm, bl);
-  float coreMist = 0.50 * smoothstep(scanPos + 0.07 * vfm, scanPos - 0.10 * vfm, bl) * (1.0 - smoothstep(0.58, 0.98, progress));
+  float spatialVeil = 1.0 - smoothstep(scanPos - 0.18 * vfm, scanPos + 0.14 * vfm, bl);
+  float coreMist = 0.50 * (1.0 - smoothstep(scanPos - 0.10 * vfm, scanPos + 0.07 * vfm, bl)) * (1.0 - smoothstep(0.58, 0.98, progress));
   float veil = clamp(max(spatialVeil * veilOpacity, coreMist), 0.0, 1.0);
   veil = mix(1.0, veil, smoothstep(0.0, 0.10, progress)) * (1.0 - smoothstep(0.86, 0.995, progress));
 
@@ -253,7 +253,7 @@ float evalSmoothedVeilShade(vec2 uv) {
   vec2 p = vec2(boxLocal.x, -boxLocal.y);
 
   float halfW = max(uSquareSize * 0.5, 2.0);
-  float halfH = max(halfW / max(u_squareAspect, 0.2), 2.0);
+  float halfH = max(halfW / max(u_squareAspect, 0.05), 2.0);
   vec2 halfBox = vec2(halfW, halfH);
   float minHalf = min(halfW, halfH);
   float radius = clamp(uCornerRadius, 0.0, minHalf);
@@ -380,7 +380,7 @@ float loaderDotMatte(float veilShade) {
 float revealRingLumaAtStageUv(vec2 stageUv) {
   vec2 stageRes = max(vec2(1.0), uCanvasRes);
   float mHalf = max(uSquareSize * 0.5, 2.0);
-  vec2 mHalfBox = vec2(mHalf, max(mHalf / max(u_squareAspect, 0.2), 2.0));
+  vec2 mHalfBox = vec2(mHalf, max(mHalf / max(u_squareAspect, 0.05), 2.0));
   vec2 mBoxSize = max(mHalfBox * 2.0, vec2(4.0));
   vec2 mBoxLocal = (stageUv - 0.5) * stageRes + vec2(0.0, uBoxCenterYOffset);
   vec2 mBoxUv = mBoxLocal / mBoxSize + 0.5;
@@ -869,7 +869,7 @@ vec3 evalParticlesSDF(vec2 screenUv, vec2 canvasRes, float vMask, int phase) {
                 float innerSq = innerRadius * innerRadius;
 
                 if (useClusterSplit) {
-                  float edgeCov = (distGSq <= innerSq) ? 1.0 : smoothstep(outerRadius, innerRadius, sqrt(distGSq));
+                  float edgeCov = (distGSq <= innerSq) ? 1.0 : (1.0 - smoothstep(innerRadius, outerRadius, sqrt(distGSq)));
                   float covCh = edgeCov * vMask * subpixelFade;
                   if (covCh > 0.0001) {
                     float mixW = clamp(covCh * (dotLumaMatte * vMask), 0.0, 1.0);
@@ -881,9 +881,9 @@ vec3 evalParticlesSDF(vec2 screenUv, vec2 canvasRes, float vMask, int phase) {
                   vec3 covRGB;
                   if (subHasRgb) {
                     vec3 dists = sqrt(vec3(distRSq, distGSq, distBSq));
-                    covRGB = smoothstep(outerRadius, innerRadius, dists) * vMask * subpixelFade;
+                    covRGB = (vec3(1.0) - smoothstep(innerRadius, outerRadius, dists)) * vMask * subpixelFade;
                   } else {
-                    float edgeCov = (distGSq <= innerSq) ? 1.0 : smoothstep(outerRadius, innerRadius, sqrt(distGSq));
+                    float edgeCov = (distGSq <= innerSq) ? 1.0 : (1.0 - smoothstep(innerRadius, outerRadius, sqrt(distGSq)));
                     covRGB = vec3(edgeCov * vMask * subpixelFade);
                   }
                   float maxCov = max(covRGB.r, max(covRGB.g, covRGB.b));
@@ -909,7 +909,7 @@ void main() {
   vec2 stageFragCoord = gl_FragCoord.xy + u_fragCoordOffset;
   vec2 canvasRes = vec2(max(1.0, u_canvasWidth), max(1.0, u_canvasHeight));
   float halfSize = max(u_squareSize * 0.5, 2.0);
-  vec2 halfBox = vec2(halfSize, max(halfSize / max(u_squareAspect, 0.2), 2.0));
+  vec2 halfBox = vec2(halfSize, max(halfSize / max(u_squareAspect, 0.05), 2.0));
   float minHalf = min(halfBox.x, halfBox.y);
   float revP = clamp(u_revealProgress, 0.0, 1.0);
 

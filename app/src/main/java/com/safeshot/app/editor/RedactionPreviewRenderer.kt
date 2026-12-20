@@ -40,9 +40,11 @@ import kotlin.random.Random
  */
 object RedactionPreviewRenderer {
     private const val TAG = "RedactionPreview"
+    private const val MAX_TILE_DIM = 1024
 
     private data class ExportBox(
-        val rect: RectF,
+        val origRect: RectF,
+        val renderRect: RectF,
         val seed: Float,
         val cornerRadiusPx: Float,
         val padPx: Int,
@@ -79,6 +81,16 @@ object RedactionPreviewRenderer {
         }
 
         val approxDensity = (outW / 360f).coerceIn(1.5f, 4.5f)
+        val snapScale = RedactionMistSnapshotState.lastScreenScale
+        val shaderScale = if (
+            RedactionMistSnapshotState.lastBitmapWidth == original.width &&
+            RedactionMistSnapshotState.lastBitmapHeight == original.height &&
+            snapScale > 0.05f
+        ) {
+            (1f / snapScale).coerceIn(0.5f, 4.0f)
+        } else {
+            (min(outW, outH) / 1080f).coerceIn(0.65f, 3.5f)
+        }
 
         if (exportStyle == RedactionExportStyle.CLASSIC_BLACK) {
             document.items.forEach { item ->
@@ -102,12 +114,27 @@ object RedactionPreviewRenderer {
             val bottom = (item.bounds.bottom - cropTop).coerceIn(0f, outH.toFloat())
             if (right <= left || bottom <= top) return@mapNotNull null
 
-            val minHalf = min((right - left) * 0.5f, (bottom - top) * 0.5f)
-            val cornerR = (min(right - left, bottom - top) * 0.24f)
+            val origRect = RectF(left, top, right, bottom)
+            val minSide = min(right - left, bottom - top)
+            val cornerR = (minSide * 0.24f)
                 .coerceIn(4f * approxDensity, 14f * approxDensity)
-            val padPx = (minHalf * 0.35f).coerceIn(8f, 22f).let { ceil(it).toInt() }
+                .coerceAtMost(minSide * 0.45f)
+            // Outset rounded bounds so all 4 corners of origRect sit strictly inside the
+            // opaque rounded boundary (1 - 1/sqrt(2) ~= 0.293 < 0.34 -> zero corner pixel leakage).
+            val coverOutset = ceil(cornerR * 0.34f)
+            val renderRect = RectF(
+                left - coverOutset,
+                top - coverOutset,
+                right + coverOutset,
+                bottom + coverOutset
+            )
+            val minHalf = min(renderRect.width() * 0.5f, renderRect.height() * 0.5f)
+            val padPx = (minHalf * 0.35f)
+                .coerceIn(8f * shaderScale, 22f * shaderScale)
+                .let { ceil(it).toInt() }
             ExportBox(
-                rect = RectF(left, top, right, bottom),
+                origRect = origRect,
+                renderRect = renderRect,
                 seed = (abs(item.id.hashCode() % 1000) / 100f),
                 cornerRadiusPx = cornerR,
                 padPx = padPx,
@@ -117,28 +144,34 @@ object RedactionPreviewRenderer {
 
         if (boxes.isEmpty()) return output
 
-        // 1. Always paint a 100% OPAQUE rounded base first to irreversibly destroy original pixels
+        // 1. Always paint a 100% OPAQUE base covering all of origRect + rounded outset first
+        //    to irreversibly destroy original pixels (zero leakage even at corners).
         val opaqueBasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = if (isDarkTheme) 0xFF0E1015.toInt() else 0xFFF4F6FA.toInt()
         }
         boxes.forEach { b ->
-            canvas.drawRoundRect(b.rect, b.cornerRadiusPx, b.cornerRadiusPx, opaqueBasePaint)
+            canvas.drawRoundRect(b.renderRect, b.cornerRadiusPx, b.cornerRadiusPx, opaqueBasePaint)
         }
 
-        // 2. Render exact live LumaVeil Phase 1 shader offscreen via EGL14 pbuffer at snapshotTimeSec
-        val renderedByGl = renderMistBoxesOffscreenGl(
+        // 2. Render exact live LumaVeil Phase 1 shader offscreen via tiled EGL14 pbuffer
+        val completedGlBoxes = renderMistBoxesOffscreenGl(
             canvas = canvas,
+            outW = outW,
+            outH = outH,
+            cropTopPx = cropTop.toFloat(),
+            pxScale = shaderScale,
             boxes = boxes,
             isDarkTheme = isDarkTheme,
             timeSec = snapshotTimeSec
         )
 
-        if (!renderedByGl) {
-            boxes.forEach { b ->
+        if (completedGlBoxes < boxes.size) {
+            for (i in completedGlBoxes until boxes.size) {
+                val b = boxes[i]
                 drawStaticMistBox(
                     canvas = canvas,
-                    rect = b.rect,
+                    rect = b.renderRect,
                     isDarkTheme = isDarkTheme,
                     density = approxDensity,
                     seed = b.seedHash
@@ -151,25 +184,31 @@ object RedactionPreviewRenderer {
 
     /**
      * Offscreen OpenGL ES 3.0 pbuffer snapshot renderer using the EXACT same Phase 1 shader
-     * formulas as `RedactionMistOverlay.kt`. Renders each box tightly around its bounds at full
-     * screenshot resolution with zero vertical flip.
+     * formulas as `RedactionMistOverlay.kt`. Tiles oversized boxes cleanly up to MAX_TILE_DIM,
+     * reuses a single direct ByteBuffer, and returns how many boxes completed without GL errors.
      */
     private fun renderMistBoxesOffscreenGl(
         canvas: Canvas,
+        outW: Int,
+        outH: Int,
+        cropTopPx: Float,
+        pxScale: Float,
         boxes: List<ExportBox>,
         isDarkTheme: Boolean,
         timeSec: Float
-    ): Boolean {
-        val maxPbufW = boxes.maxOf { box ->
-            val x0 = floor(box.rect.left - box.padPx).toInt()
-            val x1 = ceil(box.rect.right + box.padPx).toInt()
-            max(1, x1 - x0)
-        }.coerceAtMost(4096)
-        val maxPbufH = boxes.maxOf { box ->
-            val y0 = floor(box.rect.top - box.padPx).toInt()
-            val y1 = ceil(box.rect.bottom + box.padPx).toInt()
-            max(1, y1 - y0)
-        }.coerceAtMost(4096)
+    ): Int {
+        var maxPatchW = 1
+        var maxPatchH = 1
+        for (box in boxes) {
+            val x0 = floor(box.renderRect.left - box.padPx).toInt().coerceIn(0, outW)
+            val y0 = floor(box.renderRect.top - box.padPx).toInt().coerceIn(0, outH)
+            val x1 = ceil(box.renderRect.right + box.padPx).toInt().coerceIn(0, outW)
+            val y1 = ceil(box.renderRect.bottom + box.padPx).toInt().coerceIn(0, outH)
+            maxPatchW = max(maxPatchW, x1 - x0)
+            maxPatchH = max(maxPatchH, y1 - y0)
+        }
+        val maxPbufW = maxPatchW.coerceIn(1, MAX_TILE_DIM)
+        val maxPbufH = maxPatchH.coerceIn(1, MAX_TILE_DIM)
 
         var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
         var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -177,13 +216,14 @@ object RedactionPreviewRenderer {
         var program = 0
         var vaoId = 0
         var vboId = 0
+        var completedBoxes = 0
 
         try {
             eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            if (eglDisplay == EGL14.EGL_NO_DISPLAY) return false
+            if (eglDisplay == EGL14.EGL_NO_DISPLAY) return 0
 
             val version = IntArray(2)
-            if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return false
+            if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return 0
 
             val configAttribs = intArrayOf(
                 EGL14.EGL_RENDERABLE_TYPE, 0x0040, // EGL_OPENGL_ES3_BIT_KHR
@@ -199,16 +239,16 @@ object RedactionPreviewRenderer {
             if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) ||
                 numConfigs[0] <= 0
             ) {
-                return false
+                return 0
             }
-            val eglConfig = configs[0] ?: return false
+            val eglConfig = configs[0] ?: return 0
 
             val ctxAttribs = intArrayOf(
                 EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
                 EGL14.EGL_NONE
             )
             eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-            if (eglContext == EGL14.EGL_NO_CONTEXT) return false
+            if (eglContext == EGL14.EGL_NO_CONTEXT) return 0
 
             val pbufAttribs = intArrayOf(
                 EGL14.EGL_WIDTH, maxPbufW,
@@ -216,12 +256,12 @@ object RedactionPreviewRenderer {
                 EGL14.EGL_NONE
             )
             eglSurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufAttribs, 0)
-            if (eglSurface == EGL14.EGL_NO_SURFACE) return false
+            if (eglSurface == EGL14.EGL_NO_SURFACE) return 0
 
-            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return false
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return 0
 
             program = buildProgram(OFFSCREEN_QUAD_VERT, OFFSCREEN_PHASE1_FRAG)
-            if (program == 0) return false
+            if (program == 0) return 0
 
             val vaoArr = IntArray(1)
             val vboArr = IntArray(1)
@@ -254,57 +294,92 @@ object RedactionPreviewRenderer {
             val uOriginPx = GLES30.glGetUniformLocation(program, "u_originPx")
             val uBoxRect = GLES30.glGetUniformLocation(program, "u_boxRect")
             val uBoxMeta = GLES30.glGetUniformLocation(program, "u_boxMeta")
+            val uPxScale = GLES30.glGetUniformLocation(program, "u_pxScale")
+            val uCropTopPx = GLES30.glGetUniformLocation(program, "u_cropTopPx")
 
             GLES30.glUseProgram(program)
             GLES30.glDisable(GLES30.GL_DEPTH_TEST)
             GLES30.glDisable(GLES30.GL_BLEND)
             GLES30.glUniform1f(uTime, timeSec)
             GLES30.glUniform1i(uIsDark, if (isDarkTheme) 1 else 0)
+            GLES30.glUniform1f(uPxScale, pxScale)
+            GLES30.glUniform1f(uCropTopPx, cropTopPx)
             GLES30.glBindVertexArray(vaoId)
 
+            // Drain any pre-existing GL error flags before rendering
+            while (GLES30.glGetError() != GLES30.GL_NO_ERROR) {
+                // no-op
+            }
+
+            // Single reusable native ByteBuffer across all boxes & tiles (bounded at <= 4MB)
+            val sharedBuf = ByteBuffer.allocateDirect(maxPbufW * maxPbufH * 4)
+                .order(ByteOrder.nativeOrder())
             val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
             for (box in boxes) {
-                val x0 = floor(box.rect.left - box.padPx).toInt()
-                val y0 = floor(box.rect.top - box.padPx).toInt()
-                val w = (ceil(box.rect.right + box.padPx).toInt() - x0).coerceIn(1, maxPbufW)
-                val h = (ceil(box.rect.bottom + box.padPx).toInt() - y0).coerceIn(1, maxPbufH)
+                val px0 = floor(box.renderRect.left - box.padPx).toInt().coerceIn(0, outW)
+                val py0 = floor(box.renderRect.top - box.padPx).toInt().coerceIn(0, outH)
+                val px1 = ceil(box.renderRect.right + box.padPx).toInt().coerceIn(0, outW)
+                val py1 = ceil(box.renderRect.bottom + box.padPx).toInt().coerceIn(0, outH)
+                if (px1 <= px0 || py1 <= py0) {
+                    completedBoxes++
+                    continue
+                }
 
-                GLES30.glViewport(0, 0, w, h)
-                GLES30.glScissor(0, 0, w, h)
-                GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
-                GLES30.glClearColor(0f, 0f, 0f, 0f)
-                GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-                GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
-
-                // Pass full output-bitmap coordinates so honeycomb lattice matches live screen phase
-                GLES30.glUniform2f(uOriginPx, x0.toFloat(), y0.toFloat())
                 GLES30.glUniform4f(
                     uBoxRect,
-                    box.rect.left,
-                    box.rect.top,
-                    box.rect.right,
-                    box.rect.bottom
+                    box.renderRect.left,
+                    box.renderRect.top,
+                    box.renderRect.right,
+                    box.renderRect.bottom
                 )
                 GLES30.glUniform2f(uBoxMeta, box.seed, box.cornerRadiusPx)
 
-                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+                var ty = py0
+                while (ty < py1) {
+                    val th = min(maxPbufH, py1 - ty)
+                    var tx = px0
+                    while (tx < px1) {
+                        val tw = min(maxPbufW, px1 - tx)
 
-                val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
-                GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
-                buf.position(0)
+                        GLES30.glViewport(0, 0, tw, th)
+                        GLES30.glScissor(0, 0, tw, th)
+                        GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+                        GLES30.glClearColor(0f, 0f, 0f, 0f)
+                        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+                        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
 
-                val patch = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                patch.copyPixelsFromBuffer(buf)
-                canvas.drawBitmap(patch, x0.toFloat(), y0.toFloat(), bitmapPaint)
-                patch.recycle()
+                        GLES30.glUniform2f(uOriginPx, tx.toFloat(), ty.toFloat())
+                        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+                        sharedBuf.clear()
+                        sharedBuf.limit(tw * th * 4)
+                        GLES30.glReadPixels(0, 0, tw, th, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, sharedBuf)
+                        val glErr = GLES30.glGetError()
+                        if (glErr != GLES30.GL_NO_ERROR) {
+                            Log.w(TAG, "Offscreen GL error 0x${Integer.toHexString(glErr)} on box $completedBoxes")
+                            GLES30.glBindVertexArray(0)
+                            return completedBoxes
+                        }
+                        sharedBuf.rewind()
+
+                        val patch = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+                        patch.copyPixelsFromBuffer(sharedBuf)
+                        canvas.drawBitmap(patch, tx.toFloat(), ty.toFloat(), bitmapPaint)
+                        patch.recycle()
+
+                        tx += tw
+                    }
+                    ty += th
+                }
+                completedBoxes++
             }
 
             GLES30.glBindVertexArray(0)
-            return true
+            return completedBoxes
         } catch (t: Throwable) {
             Log.w(TAG, "Offscreen LumaVeil export fallback to static canvas", t)
-            return false
+            return completedBoxes
         } finally {
             if (program != 0) GLES30.glDeleteProgram(program)
             if (vaoId != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(vaoId), 0)
@@ -550,6 +625,8 @@ uniform int u_isDark;
 uniform vec2 u_originPx;
 uniform vec4 u_boxRect;
 uniform vec2 u_boxMeta;
+uniform float u_pxScale;
+uniform float u_cropTopPx;
 
 float sdRoundedBox(vec2 p, vec2 b, float r) {
   vec2 q = abs(p) - b + r;
@@ -645,7 +722,7 @@ float evalBoxVeilShade(vec2 q, float dNorm, float timeSec, float seed) {
   return clamp(max(w0, max(w1, w2)) * 0.85 + (w0 + w1 + w2) * 0.25, 0.0, 1.0);
 }
 
-float honeycombDotCov(vec2 pPx, float spacing, float dotRadius) {
+float honeycombDotCov(vec2 pPx, float spacing, float dotRadius, float aaPx) {
   const mat2 unrot = mat2(0.9511, 0.3090, -0.3090, 0.9511);
   vec2 pu = unrot * pPx;
 
@@ -663,18 +740,19 @@ float honeycombDotCov(vec2 pPx, float spacing, float dotRadius) {
   }
 
   float innerR = dotRadius * 0.42;
-  return 1.0 - smoothstep(innerR, dotRadius + 0.9, minDist);
+  return 1.0 - smoothstep(innerR, dotRadius + aaPx, minDist);
 }
 
 void main() {
   // glReadPixels row 0 corresponds to gl_FragCoord.y = 0.5 -> top row of Bitmap (zero flip)
   vec2 fragPx = u_originPx + gl_FragCoord.xy;
+  float pxScale = max(u_pxScale, 0.25);
 
   vec2 center = 0.5 * (u_boxRect.xy + u_boxRect.zw);
   vec2 halfSize = max(0.5 * (u_boxRect.zw - u_boxRect.xy), vec2(2.0));
   float minHalf = min(halfSize.x, halfSize.y);
   float cornerR = min(u_boxMeta.y, minHalf);
-  float featherPx = clamp(minHalf * 0.12, 2.0, 6.0);
+  float featherPx = clamp(minHalf * 0.12, 2.0 * pxScale, 6.0 * pxScale);
 
   vec2 p = fragPx - center;
   float dist = sdRoundedBox(p, halfSize, cornerR);
@@ -686,25 +764,27 @@ void main() {
   float seed = u_boxMeta.x;
   float t = u_time;
 
-  float spacing = clamp(minHalf * 0.16, 7.5, 13.0);
+  float spacing = clamp(minHalf * 0.16, 7.5 * pxScale, 13.0 * pxScale);
   float dotRadius = spacing * 0.27;
-  float grain = (hash12(fragPx * 0.65 + fract(t * 15.0) * 19.0) - 0.5) * 0.036;
+  float aaPx = 0.9 * pxScale;
+  vec2 worldPx = fragPx + vec2(0.0, u_cropTopPx);
+  float grain = (hash12((worldPx / pxScale) * 0.65 + fract(t * 15.0) * 19.0) - 0.5) * 0.036;
 
   float veilShade = evalBoxVeilShade(q, dNorm, t, seed);
 
   vec2 latticeWarp = vec2(
     sin(q.y * 3.2 + t * 2.0 + seed),
     cos(q.x * 3.2 - t * 1.7 + seed)
-  ) * 1.6;
-  vec2 pDot = fragPx + latticeWarp;
+  ) * (1.6 * pxScale);
+  vec2 pDot = worldPx + latticeWarp;
 
   vec2 rgbShift = vec2(-0.105, 0.994) * (spacing * 0.24);
   float matte = smoothstep(0.10, 0.84, veilShade * 1.55);
 
   vec3 pWeights = vec3(
-    honeycombDotCov(pDot - rgbShift, spacing, dotRadius),
-    honeycombDotCov(pDot, spacing, dotRadius),
-    honeycombDotCov(pDot + rgbShift, spacing, dotRadius)
+    honeycombDotCov(pDot - rgbShift, spacing, dotRadius, aaPx),
+    honeycombDotCov(pDot, spacing, dotRadius, aaPx),
+    honeycombDotCov(pDot + rgbShift, spacing, dotRadius, aaPx)
   ) * matte;
 
   float pAvg = (pWeights.r + pWeights.g + pWeights.b) * 0.3333333;
@@ -731,7 +811,7 @@ void main() {
     col += grain * 0.65;
   }
 
-  float rim = smoothstep(-2.6, -0.4, dist) * (1.0 - smoothstep(-0.4, 0.8, dist));
+  float rim = smoothstep(-2.6 * pxScale, -0.4 * pxScale, dist) * (1.0 - smoothstep(-0.4 * pxScale, 0.8 * pxScale, dist));
   col = mix(col, (u_isDark != 0) ? vec3(0.62, 0.70, 0.84) : vec3(1.0), rim * ((u_isDark != 0) ? 0.26 : 0.68));
 
   float outShadow = (u_isDark == 0)

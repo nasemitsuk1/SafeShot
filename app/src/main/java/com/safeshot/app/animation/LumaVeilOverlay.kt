@@ -14,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -41,6 +42,7 @@ fun LumaVeilOverlay(
     targetBitmap: Bitmap?,
     useDarkVeil: Boolean,
     totalDurationMs: Long,
+    onPhase2Start: () -> Unit = {},
     onBottomBarCue: () -> Unit,
     onFinished: () -> Unit,
     modifier: Modifier = Modifier
@@ -49,14 +51,16 @@ fun LumaVeilOverlay(
         if (useDarkVeil) LumaVeilPreset.DARK else LumaVeilPreset.LIGHT
     }
 
+    val latestOnPhase2Start by rememberUpdatedState(onPhase2Start)
     val latestOnBottomBarCue by rememberUpdatedState(onBottomBarCue)
     val latestOnFinished by rememberUpdatedState(onFinished)
 
-    var firstGlFrameReady by remember { mutableStateOf(false) }
-    var glAnimDone by remember { mutableStateOf(false) }
-    var finishedDispatched by remember { mutableStateOf(false) }
-    val overlayAlpha = remember { Animatable(1f) }
     val rawImageBitmap = remember(rawBitmap) { rawBitmap.asImageBitmap() }
+
+    var firstGlFrameReady by remember(rawBitmap, preset, totalDurationMs) { mutableStateOf(false) }
+    var glAnimDone by remember(rawBitmap, preset, totalDurationMs) { mutableStateOf(false) }
+    var finishedDispatched by remember(rawBitmap, preset, totalDurationMs) { mutableStateOf(false) }
+    val overlayAlpha = remember(rawBitmap, preset, totalDurationMs) { Animatable(1f) }
 
     val renderer = remember(rawBitmap, preset, totalDurationMs) {
         LumaVeilGlRenderer(
@@ -65,6 +69,7 @@ fun LumaVeilOverlay(
             preset = preset,
             totalDurationMs = totalDurationMs,
             onFirstFrameRendered = { firstGlFrameReady = true },
+            onPhase2Start = { latestOnPhase2Start() },
             onBottomBarCue = { latestOnBottomBarCue() },
             onAnimationComplete = { glAnimDone = true }
         )
@@ -73,6 +78,7 @@ fun LumaVeilOverlay(
     fun finishOverlayOnce() {
         if (finishedDispatched) return
         finishedDispatched = true
+        latestOnPhase2Start()
         latestOnBottomBarCue()
         renderer.release()
         latestOnFinished()
@@ -84,22 +90,24 @@ fun LumaVeilOverlay(
         }
     }
 
-    // Fail-safe watchdog: if SurfaceTexture never becomes available or GL stalls during a rapid
-    // screenshot / window transition, hand off cleanly instead of stranding the editor.
+    // Fail-safe watchdog strictly longer than renderer's max wait (totalDurationMs + 1600ms)
+    // so slow OCR/NER detection never gets aborted mid-Phase-2 reveal.
     LaunchedEffect(renderer, totalDurationMs) {
-        delay(650L)
+        val firstFrameTimeoutMs = 950L
+        delay(firstFrameTimeoutMs)
         if (!firstGlFrameReady && !glAnimDone) {
             glAnimDone = true
             return@LaunchedEffect
         }
-        val remainingMs = (totalDurationMs.coerceIn(450L, 3000L) + 1100L - 650L).coerceAtLeast(600L)
+        val remainingMs = (totalDurationMs.coerceIn(450L, 3000L) + 2100L - firstFrameTimeoutMs)
+            .coerceAtLeast(1000L)
         delay(remainingMs)
         if (!glAnimDone) {
             glAnimDone = true
         }
     }
 
-    LaunchedEffect(glAnimDone) {
+    LaunchedEffect(renderer, glAnimDone) {
         if (glAnimDone) {
             overlayAlpha.animateTo(
                 targetValue = 0f,
@@ -141,40 +149,42 @@ fun LumaVeilOverlay(
             )
         }
 
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                TextureView(ctx).apply {
-                    isOpaque = false
-                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(
-                            surface: SurfaceTexture,
-                            width: Int,
-                            height: Int
-                        ) {
-                            renderer.start(surface, width, height)
-                        }
-
-                        override fun onSurfaceTextureSizeChanged(
-                            surface: SurfaceTexture,
-                            width: Int,
-                            height: Int
-                        ) {
-                            renderer.updateSize(width, height)
-                        }
-
-                        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                            renderer.release()
-                            if (!glAnimDone) {
-                                glAnimDone = true
+        key(renderer) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        isOpaque = false
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(
+                                surface: SurfaceTexture,
+                                width: Int,
+                                height: Int
+                            ) {
+                                renderer.start(surface, width, height)
                             }
-                            return true
-                        }
 
-                        override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                            override fun onSurfaceTextureSizeChanged(
+                                surface: SurfaceTexture,
+                                width: Int,
+                                height: Int
+                            ) {
+                                renderer.updateSize(width, height)
+                            }
+
+                            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                                renderer.release()
+                                if (!glAnimDone) {
+                                    glAnimDone = true
+                                }
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                        }
                     }
                 }
-            }
-        )
+            )
+        }
     }
 }

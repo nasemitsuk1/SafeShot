@@ -21,7 +21,8 @@ object EditorTransitionBitmapBuilder {
         document: EditorDocument,
         statusBarHeightPx: Int,
         density: Float,
-        isDarkTheme: Boolean = false
+        isDarkTheme: Boolean = false,
+        viewportScale: Float = 1f
     ): Bitmap {
         val imgW = original.width
         val imgH = original.height
@@ -35,6 +36,8 @@ object EditorTransitionBitmapBuilder {
 
         val out = original.copy(Bitmap.Config.ARGB_8888, true) ?: return original
         val canvas = Canvas(out)
+        val safeViewportScale = viewportScale.coerceIn(0.15f, 4f)
+        val effectiveDensity = (density / safeViewportScale).coerceIn(1f, 12f)
 
         if (hasStatusOverlay) {
             val cropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -46,27 +49,32 @@ object EditorTransitionBitmapBuilder {
             val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = 0xFF60A5FA.toInt()
                 style = Paint.Style.STROKE
-                strokeWidth = 2f * density
-                pathEffect = DashPathEffect(floatArrayOf(14f, 10f), 0f)
+                strokeWidth = 2f * effectiveDensity
+                pathEffect = DashPathEffect(
+                    floatArrayOf(14f / safeViewportScale, 10f / safeViewportScale),
+                    0f
+                )
             }
             val y = effectiveStatusPx.toFloat()
             canvas.drawLine(0f, y, imgW.toFloat(), y, linePaint)
         }
 
         val selectedId = document.items.firstOrNull { it.isEnabled }?.id
-        val dashCancelled = DashPathEffect(floatArrayOf(12f, 9f), 0f)
-        val scale = (imgW / 360f).coerceIn(1.5f, 4.5f)
+        val dashCancelled = DashPathEffect(
+            floatArrayOf(10f * effectiveDensity, 7f * effectiveDensity),
+            0f
+        )
 
         for (item in document.items) {
             val r = RectF(item.bounds)
             if (!item.isEnabled) {
                 val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     style = Paint.Style.STROKE
-                    strokeWidth = 1.6f * scale
+                    strokeWidth = 1.4f * effectiveDensity
                     pathEffect = dashCancelled
-                    color = if (isDarkTheme) 0x80E5E7EB.toInt() else 0x8064748B.toInt()
+                    color = if (isDarkTheme) 0x8CE5E7EB.toInt() else 0x9464748B.toInt()
                 }
-                val cr = 6f * scale
+                val cr = 6f * effectiveDensity
                 canvas.drawRoundRect(r, cr, cr, strokePaint)
                 continue
             }
@@ -76,7 +84,7 @@ object EditorTransitionBitmapBuilder {
                 canvas = canvas,
                 rect = r,
                 isDarkTheme = isDarkTheme,
-                density = scale,
+                density = effectiveDensity,
                 seed = item.id.hashCode()
             )
 
@@ -86,7 +94,7 @@ object EditorTransitionBitmapBuilder {
                 rect = r,
                 isSelected = item.id == selectedId,
                 isDarkTheme = isDarkTheme,
-                density = scale
+                density = effectiveDensity
             )
         }
 

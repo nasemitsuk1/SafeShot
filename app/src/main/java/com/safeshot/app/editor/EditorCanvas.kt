@@ -13,11 +13,14 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -38,8 +41,10 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.safeshot.app.animation.RedactionMistBox
 import com.safeshot.app.animation.RedactionMistOverlay
+import com.safeshot.app.animation.RedactionMistSnapshotState
 import com.safeshot.app.model.EditorDocument
 import com.safeshot.app.model.RedactionItem
+import com.safeshot.app.model.RedactionSource
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -69,9 +74,11 @@ private sealed class ActiveGesture {
     data class Resize(
         val itemId: String,
         val handle: CornerHandle,
+        val startScreenPt: Offset,
         val startImagePt: Offset,
         val origBounds: RectF,
-        var changed: Boolean = false
+        val tapInsideBox: Boolean,
+        var resizing: Boolean = false
     ) : ActiveGesture()
 
     data class PressItem(
@@ -154,6 +161,7 @@ fun EditorCanvas(
     onAddManualItem: (RectF) -> Unit,
     onPreviewBoundsChange: (String, RectF) -> Unit,
     onCommitBoundsChange: () -> Unit,
+    onRevertBoundsPreview: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
@@ -162,20 +170,41 @@ fun EditorCanvas(
     val tapSlopPx = with(density) { 8.dp.toPx() }
     val drawMinSlopPx = with(density) { 10.dp.toPx() }
     val handleHitRadiusPx = with(density) { 24.dp.toPx() }
+    val minHandleHitRadiusPx = with(density) { 10.dp.toPx() }
     val bracketOutsetSelectedPx = with(density) { 4.dp.toPx() }
 
     val latestDoc by rememberUpdatedState(document)
     val latestSelectedId by rememberUpdatedState(selectedId)
     val latestPreviewSolid by rememberUpdatedState(isPreviewSolid)
+    val latestOnSelectItem by rememberUpdatedState(onSelectItem)
+    val latestOnToggleItem by rememberUpdatedState(onToggleItem)
+    val latestOnAddManualItem by rememberUpdatedState(onAddManualItem)
+    val latestOnPreviewBoundsChange by rememberUpdatedState(onPreviewBoundsChange)
+    val latestOnCommitBoundsChange by rememberUpdatedState(onCommitBoundsChange)
+    val latestOnRevertBoundsPreview by rememberUpdatedState(onRevertBoundsPreview)
 
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var draftRectImage by remember { mutableStateOf<RectF?>(null) }
     var mistGlReady by remember(bitmap) { mutableStateOf(false) }
 
+    LaunchedEffect(isPreviewSolid) {
+        if (isPreviewSolid) {
+            mistGlReady = false
+        }
+    }
+
+    val boxAnimScope = rememberCoroutineScope()
     val boxAnimMap = remember(bitmap) {
         mutableStateMapOf<String, BoxAnimState>()
     }
     var initializedFirstBatch by remember(bitmap) { mutableStateOf(false) }
+
+    DisposableEffect(bitmap) {
+        onDispose {
+            boxAnimMap.values.forEach { it.animJob?.cancel() }
+            boxAnimMap.clear()
+        }
+    }
 
     val itemStateSignature = remember(document.items) {
         document.items.map { it.id to it.isEnabled }
@@ -184,19 +213,21 @@ fun EditorCanvas(
     LaunchedEffect(itemStateSignature) {
         val currentIds = document.items.mapTo(HashSet()) { it.id }
         val staleIds = boxAnimMap.keys.filter { it !in currentIds }
-        staleIds.forEach { boxAnimMap.remove(it) }
+        staleIds.forEach { id ->
+            boxAnimMap.remove(id)?.animJob?.cancel()
+        }
 
         document.items.forEach { item ->
             val existing = boxAnimMap[item.id]
             if (existing == null) {
-                val animateNew = initializedFirstBatch && item.isEnabled
+                val animateNew = (initializedFirstBatch || item.source == RedactionSource.MANUAL) && item.isEnabled
                 val created = BoxAnimState(
                     initialEnabled = item.isEnabled,
                     initialProgress = if (animateNew) 0f else 1f
                 )
                 boxAnimMap[item.id] = created
                 if (animateNew) {
-                    created.animJob = launch {
+                    created.animJob = boxAnimScope.launch {
                         created.isPhase2 = false
                         created.progress.animateTo(
                             targetValue = 1f,
@@ -207,26 +238,19 @@ fun EditorCanvas(
             } else if (existing.lastEnabled != item.isEnabled) {
                 existing.lastEnabled = item.isEnabled
                 existing.animJob?.cancel()
-                if (!item.isEnabled) {
-                    // Tap to cancel -> Authentic 4-effect center-outward Phase 2 Apparition dissolve
-                    existing.isPhase2 = true
-                    existing.animJob = launch {
-                        existing.progress.snapTo(0f)
-                        existing.progress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = tween(durationMillis = 460, easing = LinearEasing)
-                        )
-                    }
-                } else {
-                    // Tap to re-enable -> Smooth Phase 1 luminous mist condensation entry
-                    existing.isPhase2 = false
-                    existing.animJob = launch {
-                        existing.progress.snapTo(0f)
-                        existing.progress.animateTo(
-                            targetValue = 1f,
-                            animationSpec = tween(durationMillis = 300, easing = LinearOutSlowInEasing)
-                        )
-                    }
+                val targetPhase2 = !item.isEnabled
+                existing.animJob = boxAnimScope.launch {
+                    // Reset progress before flipping phase so Compose never renders a 1-frame pop/blink
+                    existing.progress.snapTo(0f)
+                    existing.isPhase2 = targetPhase2
+                    existing.progress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = if (targetPhase2) {
+                            tween(durationMillis = 460, easing = LinearEasing)
+                        } else {
+                            tween(durationMillis = 300, easing = LinearOutSlowInEasing)
+                        }
+                    )
                 }
             }
         }
@@ -245,6 +269,14 @@ fun EditorCanvas(
         transform.left + transform.width,
         transform.top + transform.height
     )
+
+    SideEffect {
+        if (canvasSize.width > 0 && canvasSize.height > 0 && transform.scale > 0.05f) {
+            RedactionMistSnapshotState.lastScreenScale = transform.scale
+            RedactionMistSnapshotState.lastBitmapWidth = imgW
+            RedactionMistSnapshotState.lastBitmapHeight = imgH
+        }
+    }
 
     // Collect active Phase 1 or mid-Apparition Phase 2 boxes for the shared GLES30 mist layer
     val mistBoxes = if (!isPreviewSolid && canvasSize.width > 0 && canvasSize.height > 0) {
@@ -361,11 +393,15 @@ fun EditorCanvas(
                         val startScreenPt = down.position
                         val startImagePt = curTransform.screenToImage(startScreenPt, imgW, imgH)
 
-                        // 1. Check 4 L-bracket corner handles of currently selected active block
+                        // 1. Check 4 corner resize handles of currently selected active block
                         var gesture: ActiveGesture? = null
                         val selectedItem = doc.items.firstOrNull { it.id == latestSelectedId && it.isEnabled }
                         if (selectedItem != null) {
                             val sr = curTransform.imageRectToScreen(selectedItem.bounds)
+                            val dynamicHandleRadius = min(
+                                handleHitRadiusPx,
+                                max(minHandleHitRadiusPx, min(sr.width(), sr.height()) * 0.32f)
+                            )
                             val corners = listOf(
                                 CornerHandle.NW to Offset(sr.left - bracketOutsetSelectedPx, sr.top - bracketOutsetSelectedPx),
                                 CornerHandle.NE to Offset(sr.right + bracketOutsetSelectedPx, sr.top - bracketOutsetSelectedPx),
@@ -376,13 +412,17 @@ fun EditorCanvas(
                                 hypot(startScreenPt.x - pos.x, startScreenPt.y - pos.y)
                             }
                             if (hitCorner != null &&
-                                hypot(startScreenPt.x - hitCorner.second.x, startScreenPt.y - hitCorner.second.y) <= handleHitRadiusPx
+                                hypot(startScreenPt.x - hitCorner.second.x, startScreenPt.y - hitCorner.second.y) <= dynamicHandleRadius
                             ) {
+                                val tapInsideBox = startScreenPt.x in (sr.left - 8f)..(sr.right + 8f) &&
+                                    startScreenPt.y in (sr.top - 8f)..(sr.bottom + 8f)
                                 gesture = ActiveGesture.Resize(
                                     itemId = selectedItem.id,
                                     handle = hitCorner.first,
+                                    startScreenPt = startScreenPt,
                                     startImagePt = startImagePt,
-                                    origBounds = RectF(selectedItem.bounds)
+                                    origBounds = RectF(selectedItem.bounds),
+                                    tapInsideBox = tapInsideBox
                                 )
                             }
                         }
@@ -422,120 +462,167 @@ fun EditorCanvas(
 
                         val minBoxW = max(60f, imgW * 0.06f)
                         val minBoxH = max(40f, imgW * 0.032f)
+                        var completedNormally = false
 
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                            val curScreenPt = change.position
-                            val curImagePt = curTransform.screenToImage(curScreenPt, imgW, imgH)
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                val curScreenPt = change.position
+                                val curImagePt = curTransform.screenToImage(curScreenPt, imgW, imgH)
 
-                            if (!change.pressed) {
-                                when (val g = activeGesture) {
-                                    is ActiveGesture.Resize -> {
-                                        if (g.changed) onCommitBoundsChange()
-                                    }
-                                    is ActiveGesture.PressItem -> {
-                                        if (g.dragging) {
-                                            onCommitBoundsChange()
-                                        } else {
-                                            onToggleItem(g.itemId)
+                                if (!change.pressed) {
+                                    when (val g = activeGesture) {
+                                        is ActiveGesture.Resize -> {
+                                            if (g.resizing) {
+                                                latestOnCommitBoundsChange()
+                                            } else if (g.tapInsideBox) {
+                                                latestOnToggleItem(g.itemId)
+                                            }
+                                        }
+                                        is ActiveGesture.PressItem -> {
+                                            if (g.dragging) {
+                                                latestOnCommitBoundsChange()
+                                            } else {
+                                                latestOnToggleItem(g.itemId)
+                                            }
+                                        }
+                                        is ActiveGesture.DrawManual -> {
+                                            draftRectImage = null
+                                            val movedScreen = hypot(
+                                                curScreenPt.x - g.startScreenPt.x,
+                                                curScreenPt.y - g.startScreenPt.y
+                                            )
+                                            if (movedScreen >= drawMinSlopPx) {
+                                                val rect = computeManualStrokeRect(
+                                                    start = g.startImagePt,
+                                                    end = curImagePt,
+                                                    imgW = imgW,
+                                                    imgH = imgH,
+                                                    minY = minImageY
+                                                )
+                                                latestOnAddManualItem(rect)
+                                            } else {
+                                                latestOnSelectItem(null)
+                                            }
                                         }
                                     }
-                                    is ActiveGesture.DrawManual -> {
-                                        draftRectImage = null
+                                    completedNormally = true
+                                    change.consume()
+                                    break
+                                }
+
+                                when (val g = activeGesture) {
+                                    is ActiveGesture.Resize -> {
                                         val movedScreen = hypot(
                                             curScreenPt.x - g.startScreenPt.x,
                                             curScreenPt.y - g.startScreenPt.y
                                         )
-                                        if (movedScreen >= drawMinSlopPx) {
-                                            val rect = computeManualStrokeRect(
+                                        if (!g.resizing && movedScreen >= tapSlopPx) {
+                                            g.resizing = true
+                                        }
+                                        if (g.resizing) {
+                                            val dx = curImagePt.x - g.startImagePt.x
+                                            val dy = curImagePt.y - g.startImagePt.y
+                                            val o = g.origBounds
+                                            val safeMinW = min(minBoxW, o.width().coerceAtLeast(1f))
+                                            val safeMinH = min(minBoxH, o.height().coerceAtLeast(1f))
+                                            val safeMinY = min(minImageY, o.top.coerceAtLeast(0f))
+                                            var l = o.left
+                                            var t = o.top
+                                            var r = o.right
+                                            var b = o.bottom
+
+                                            when (g.handle) {
+                                                CornerHandle.NW -> {
+                                                    val maxL = (o.right - safeMinW).coerceAtLeast(0f)
+                                                    val maxT = (o.bottom - safeMinH).coerceAtLeast(0f)
+                                                    val minT = safeMinY.coerceAtMost(maxT)
+                                                    l = (o.left + dx).coerceIn(0f, maxL)
+                                                    t = (o.top + dy).coerceIn(minT, maxT)
+                                                }
+                                                CornerHandle.NE -> {
+                                                    val maxR = max(imgW.toFloat(), o.right)
+                                                    val minR = (o.left + safeMinW).coerceAtMost(maxR)
+                                                    val maxT = (o.bottom - safeMinH).coerceAtLeast(0f)
+                                                    val minT = safeMinY.coerceAtMost(maxT)
+                                                    r = (o.right + dx).coerceIn(minR, maxR)
+                                                    t = (o.top + dy).coerceIn(minT, maxT)
+                                                }
+                                                CornerHandle.SW -> {
+                                                    val maxL = (o.right - safeMinW).coerceAtLeast(0f)
+                                                    val maxB = max(imgH.toFloat(), o.bottom)
+                                                    val minB = (o.top + safeMinH).coerceAtMost(maxB)
+                                                    l = (o.left + dx).coerceIn(0f, maxL)
+                                                    b = (o.bottom + dy).coerceIn(minB, maxB)
+                                                }
+                                                CornerHandle.SE -> {
+                                                    val maxR = max(imgW.toFloat(), o.right)
+                                                    val minR = (o.left + safeMinW).coerceAtMost(maxR)
+                                                    val maxB = max(imgH.toFloat(), o.bottom)
+                                                    val minB = (o.top + safeMinH).coerceAtMost(maxB)
+                                                    r = (o.right + dx).coerceIn(minR, maxR)
+                                                    b = (o.bottom + dy).coerceIn(minB, maxB)
+                                                }
+                                            }
+                                            latestOnPreviewBoundsChange(g.itemId, RectF(l, t, r, b))
+                                        }
+                                    }
+                                    is ActiveGesture.PressItem -> {
+                                        if (g.wasEnabled) {
+                                            val movedScreen = hypot(
+                                                curScreenPt.x - g.startScreenPt.x,
+                                                curScreenPt.y - g.startScreenPt.y
+                                            )
+                                            if (!g.dragging && movedScreen >= tapSlopPx) {
+                                                g.dragging = true
+                                            }
+                                            if (g.dragging) {
+                                                val dx = curImagePt.x - g.startImagePt.x
+                                                val dy = curImagePt.y - g.startImagePt.y
+                                                val w = g.origBounds.width().coerceAtLeast(1f)
+                                                val h = g.origBounds.height().coerceAtLeast(1f)
+                                                val maxL = (imgW - w).coerceAtLeast(0f)
+                                                val safeMinY = min(minImageY, (imgH - h).coerceAtLeast(0f))
+                                                val maxT = (imgH - h).coerceAtLeast(safeMinY)
+                                                val nl = (g.origBounds.left + dx).coerceIn(0f, maxL)
+                                                val nt = (g.origBounds.top + dy).coerceIn(safeMinY, maxT)
+                                                latestOnPreviewBoundsChange(g.itemId, RectF(nl, nt, nl + w, nt + h))
+                                            }
+                                        }
+                                    }
+                                    is ActiveGesture.DrawManual -> {
+                                        g.currentImagePt = curImagePt
+                                        val movedScreen = hypot(
+                                            curScreenPt.x - g.startScreenPt.x,
+                                            curScreenPt.y - g.startScreenPt.y
+                                        )
+                                        draftRectImage = if (movedScreen >= drawMinSlopPx) {
+                                            computeManualStrokeRect(
                                                 start = g.startImagePt,
                                                 end = curImagePt,
                                                 imgW = imgW,
                                                 imgH = imgH,
                                                 minY = minImageY
                                             )
-                                            onAddManualItem(rect)
                                         } else {
-                                            onSelectItem(null)
+                                            null
                                         }
                                     }
                                 }
                                 change.consume()
-                                break
                             }
-
-                            when (val g = activeGesture) {
-                                is ActiveGesture.Resize -> {
-                                    val dx = curImagePt.x - g.startImagePt.x
-                                    val dy = curImagePt.y - g.startImagePt.y
-                                    val o = g.origBounds
-                                    var l = o.left
-                                    var t = o.top
-                                    var r = o.right
-                                    var b = o.bottom
-
-                                    when (g.handle) {
-                                        CornerHandle.NW -> {
-                                            l = (o.left + dx).coerceIn(0f, o.right - minBoxW)
-                                            t = (o.top + dy).coerceIn(minImageY, o.bottom - minBoxH)
-                                        }
-                                        CornerHandle.NE -> {
-                                            r = (o.right + dx).coerceIn(o.left + minBoxW, imgW.toFloat())
-                                            t = (o.top + dy).coerceIn(minImageY, o.bottom - minBoxH)
-                                        }
-                                        CornerHandle.SW -> {
-                                            l = (o.left + dx).coerceIn(0f, o.right - minBoxW)
-                                            b = (o.bottom + dy).coerceIn(o.top + minBoxH, imgH.toFloat())
-                                        }
-                                        CornerHandle.SE -> {
-                                            r = (o.right + dx).coerceIn(o.left + minBoxW, imgW.toFloat())
-                                            b = (o.bottom + dy).coerceIn(o.top + minBoxH, imgH.toFloat())
-                                        }
-                                    }
-                                    g.changed = true
-                                    onPreviewBoundsChange(g.itemId, RectF(l, t, r, b))
-                                }
-                                is ActiveGesture.PressItem -> {
-                                    if (g.wasEnabled) {
-                                        val movedScreen = hypot(
-                                            curScreenPt.x - g.startScreenPt.x,
-                                            curScreenPt.y - g.startScreenPt.y
-                                        )
-                                        if (!g.dragging && movedScreen >= tapSlopPx) {
-                                            g.dragging = true
-                                        }
-                                        if (g.dragging) {
-                                            val dx = curImagePt.x - g.startImagePt.x
-                                            val dy = curImagePt.y - g.startImagePt.y
-                                            val w = g.origBounds.width()
-                                            val h = g.origBounds.height()
-                                            val nl = (g.origBounds.left + dx).coerceIn(0f, imgW - w)
-                                            val nt = (g.origBounds.top + dy).coerceIn(minImageY, imgH - h)
-                                            onPreviewBoundsChange(g.itemId, RectF(nl, nt, nl + w, nt + h))
-                                        }
-                                    }
-                                }
-                                is ActiveGesture.DrawManual -> {
-                                    g.currentImagePt = curImagePt
-                                    val movedScreen = hypot(
-                                        curScreenPt.x - g.startScreenPt.x,
-                                        curScreenPt.y - g.startScreenPt.y
-                                    )
-                                    draftRectImage = if (movedScreen >= drawMinSlopPx) {
-                                        computeManualStrokeRect(
-                                            start = g.startImagePt,
-                                            end = curImagePt,
-                                            imgW = imgW,
-                                            imgH = imgH,
-                                            minY = minImageY
-                                        )
-                                    } else {
-                                        null
-                                    }
+                        } finally {
+                            if (activeGesture is ActiveGesture.DrawManual) {
+                                draftRectImage = null
+                            }
+                            if (!completedNormally) {
+                                val hadPreview = (activeGesture is ActiveGesture.Resize && activeGesture.resizing) ||
+                                    (activeGesture is ActiveGesture.PressItem && activeGesture.dragging)
+                                if (hadPreview) {
+                                    latestOnRevertBoundsPreview()
                                 }
                             }
-                            change.consume()
                         }
                     }
                 }
@@ -642,11 +729,10 @@ private fun DrawScope.drawRedactionChrome(
 
     if (isPreviewSolid) {
         if (!item.isEnabled) return
-        val pad = 2.dp.toPx()
         drawRect(
             color = Color.Black,
-            topLeft = Offset(sr.left - pad, sr.top - pad),
-            size = Size(sr.width() + pad * 2f, sr.height() + pad * 2f)
+            topLeft = Offset(sr.left, sr.top),
+            size = Size(sr.width(), sr.height())
         )
         return
     }
