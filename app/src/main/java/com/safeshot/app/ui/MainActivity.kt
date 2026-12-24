@@ -555,6 +555,7 @@ private fun MainSetupScreenContent(
                                     )
                                     val sampleBitmap = sample.bitmap ?: return@withContext false
                                     val doc = sample.initialDocument ?: return@withContext false
+                                    CaptureSessionStore.update(sample, appContext)
                                     val exported = MediaStoreSafeExporter(appContext).exportToCacheForShare(
                                         original = sampleBitmap,
                                         document = doc,

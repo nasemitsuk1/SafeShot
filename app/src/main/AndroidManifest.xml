@@ -81,6 +81,7 @@
             android:excludeFromRecents="true"
             android:exported="false"
             android:noHistory="true"
+            android:taskAffinity=""
             android:theme="@style/Theme.SafeShot.Trigger" />
 
         <receiver

@@ -117,7 +117,7 @@ class EditorActivity : ComponentActivity() {
             SafeShotTheme {
                 val result by CaptureSessionStore.latestResult.collectAsState()
                 val capture = result
-                if (capture?.bitmap == null) {
+                if (capture?.bitmap == null || capture.bitmap.isRecycled) {
                     EmptyCaptureFallback(
                         onOpenDebug = {
                             startActivity(Intent(this, CaptureDebugActivity::class.java))
