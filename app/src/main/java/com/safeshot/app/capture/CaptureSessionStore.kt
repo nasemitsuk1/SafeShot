@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.RectF
 import com.safeshot.app.model.CaptureResult
 import com.safeshot.app.model.CaptureSource
+import com.safeshot.app.model.CaptureTile
 import com.safeshot.app.model.EditorDocument
 import com.safeshot.app.model.RedactionItem
 import com.safeshot.app.model.RedactionSource
@@ -35,9 +36,10 @@ import kotlin.coroutines.coroutineContext
 object CaptureSessionStore {
     private const val SESSION_CACHE_DIR = "session_cache"
     private const val CAPTURE_FILE_NAME = "latest_capture.png"
+    private const val TILE_FILE_PREFIX = "latest_tile_"
     private const val META_FILE_NAME = "latest_meta.json"
     private const val MAX_META_FILE_BYTES = 2L * 1024L * 1024L
-    private const val MAX_DECODE_PIXELS = 33_554_432L
+    private const val MAX_DECODE_PIXELS = 60_000_000L
 
     private val _latestResult = MutableStateFlow<CaptureResult?>(null)
     val latestResult: StateFlow<CaptureResult?> = _latestResult.asStateFlow()
@@ -48,8 +50,10 @@ object CaptureSessionStore {
     private var pendingWriteJob: Job? = null
 
     @JvmOverloads
-    fun update(result: CaptureResult, context: Context? = null) {
+    fun update(result: CaptureResult, context: Context? = null, persistToDisk: Boolean = true) {
         _latestResult.value = result
+        if (!persistToDisk) return
+
         val generation = writeGeneration.incrementAndGet()
         val appContext = context?.applicationContext
 
@@ -61,17 +65,17 @@ object CaptureSessionStore {
                 return
             }
 
-            val bitmap = result.bitmap
-            if (bitmap == null || result.error != null || bitmap.isRecycled) {
+            if (result.error != null || !result.hasValidImage) {
                 deleteSessionCacheFilesLocked(appContext)
                 return
             }
 
+            val tilesSnapshot = result.effectiveTiles
             pendingWriteJob = ioScope.launch {
                 persistCaptureToDisk(
                     context = appContext,
                     result = result,
-                    bitmap = bitmap,
+                    tiles = tilesSnapshot,
                     generation = generation
                 )
             }
@@ -80,21 +84,20 @@ object CaptureSessionStore {
 
     fun restoreIfEmpty(context: Context): CaptureResult? {
         val current = _latestResult.value
-        if (current?.bitmap != null && !current.bitmap.isRecycled) {
+        if (current?.hasValidImage == true) {
             return current
         }
 
         val appContext = context.applicationContext
         return synchronized(diskLock) {
             val latest = _latestResult.value
-            if (latest?.bitmap != null && !latest.bitmap.isRecycled) {
+            if (latest?.hasValidImage == true) {
                 return@synchronized latest
             }
 
             val dir = sessionCacheDir(appContext)
-            val captureFile = File(dir, CAPTURE_FILE_NAME)
             val metaFile = File(dir, META_FILE_NAME)
-            if (!captureFile.isFile || !metaFile.isFile) {
+            if (!metaFile.isFile) {
                 return@synchronized null
             }
 
@@ -106,6 +109,60 @@ object CaptureSessionStore {
 
                 val metaJson = metaFile.readText(Charsets.UTF_8)
                 val parsed = parseMetadata(metaJson) ?: return@synchronized null
+
+                if (parsed.tileTops.size > 1) {
+                    var totalPixels = 0L
+                    val tileFiles = parsed.tileTops.indices.map { idx ->
+                        File(dir, "${TILE_FILE_PREFIX}${idx}.png")
+                    }
+                    if (tileFiles.any { !it.isFile }) {
+                        return@synchronized null
+                    }
+                    for (tileFile in tileFiles) {
+                        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeFile(tileFile.absolutePath, boundsOpts)
+                        val outW = boundsOpts.outWidth
+                        val outH = boundsOpts.outHeight
+                        if (outW <= 0 || outH <= 0) return@synchronized null
+                        totalPixels += outW.toLong() * outH.toLong()
+                        if (totalPixels > MAX_DECODE_PIXELS) return@synchronized null
+                    }
+
+                    val decodedTiles = mutableListOf<CaptureTile>()
+                    try {
+                        for (idx in tileFiles.indices) {
+                            val bmp = BitmapFactory.decodeFile(tileFiles[idx].absolutePath)
+                                ?: return@synchronized null
+                            if (bmp.isRecycled) return@synchronized null
+                            decodedTiles.add(CaptureTile(bitmap = bmp, topPx = parsed.tileTops[idx]))
+                        }
+                    } catch (t: Throwable) {
+                        decodedTiles.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+                        throw t
+                    }
+
+                    if (decodedTiles.isEmpty()) return@synchronized null
+                    val restoredW = decodedTiles.first().width
+                    val restoredH = decodedTiles.maxOf { it.bottomPx }
+                    if (parsed.imageWidth > 0 && parsed.imageHeight > 0 &&
+                        (parsed.imageWidth != restoredW || parsed.imageHeight != restoredH)
+                    ) {
+                        decodedTiles.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+                        return@synchronized null
+                    }
+
+                    val restored = parsed.result.copy(
+                        bitmap = decodedTiles.first().bitmap,
+                        tiles = decodedTiles
+                    )
+                    _latestResult.value = restored
+                    return@synchronized restored
+                }
+
+                val captureFile = File(dir, CAPTURE_FILE_NAME)
+                if (!captureFile.isFile) {
+                    return@synchronized null
+                }
 
                 val boundsOpts = BitmapFactory.Options().apply {
                     inJustDecodeBounds = true
@@ -128,7 +185,7 @@ object CaptureSessionStore {
                     return@synchronized null
                 }
 
-                val restored = parsed.result.copy(bitmap = decodedBitmap)
+                val restored = parsed.result.copy(bitmap = decodedBitmap, tiles = emptyList())
                 _latestResult.value = restored
                 restored
             } catch (_: OutOfMemoryError) {
@@ -141,7 +198,7 @@ object CaptureSessionStore {
 
     suspend fun restoreIfEmptySuspend(context: Context): CaptureResult? {
         val current = _latestResult.value
-        if (current?.bitmap != null && !current.bitmap.isRecycled) {
+        if (current?.hasValidImage == true) {
             return current
         }
         val appContext = context.applicationContext
@@ -169,7 +226,10 @@ object CaptureSessionStore {
         File(dir, CAPTURE_FILE_NAME).delete()
         File(dir, META_FILE_NAME).delete()
         dir.listFiles()?.forEach { file ->
-            if (file.name.endsWith(".tmp") || file.name.contains(".tmp.")) {
+            if (file.name.startsWith(TILE_FILE_PREFIX) ||
+                file.name.endsWith(".tmp") ||
+                file.name.contains(".tmp.")
+            ) {
                 file.delete()
             }
         }
@@ -178,28 +238,58 @@ object CaptureSessionStore {
     private suspend fun persistCaptureToDisk(
         context: Context,
         result: CaptureResult,
-        bitmap: Bitmap,
+        tiles: List<CaptureTile>,
         generation: Long
     ) {
         val dir = sessionCacheDir(context)
-        val captureTmp = File(dir, "$CAPTURE_FILE_NAME.tmp.$generation")
         val metaTmp = File(dir, "$META_FILE_NAME.tmp.$generation")
+        val tempImageFiles = mutableListOf<Pair<File, File>>()
         try {
             if (!dir.exists() && !dir.mkdirs()) {
                 return
             }
-            if (bitmap.isRecycled) return
+            if (tiles.isEmpty() || tiles.any { it.bitmap.isRecycled }) return
 
-            val width = bitmap.width
-            val height = bitmap.height
-            val metaBytes = serializeMetadata(result, width, height).toByteArray(Charsets.UTF_8)
+            val width = tiles.first().width
+            val height = tiles.maxOf { it.bottomPx }
+            val isMultiTile = tiles.size > 1
+            val metaBytes = serializeMetadata(
+                result = result,
+                imageWidth = width,
+                imageHeight = height,
+                tileTops = if (isMultiTile) tiles.map { it.topPx } else emptyList()
+            ).toByteArray(Charsets.UTF_8)
 
-            FileOutputStream(captureTmp).use { fos ->
-                if (bitmap.isRecycled) return
-                val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
-                if (!ok) throw IOException("Failed to compress capture bitmap to PNG")
-                fos.flush()
-                fos.fd.sync()
+            if (!isMultiTile) {
+                val bitmap = tiles.first().bitmap
+                val captureTmp = File(dir, "$CAPTURE_FILE_NAME.tmp.$generation")
+                val captureTarget = File(dir, CAPTURE_FILE_NAME)
+                tempImageFiles.add(captureTmp to captureTarget)
+                FileOutputStream(captureTmp).use { fos ->
+                    if (bitmap.isRecycled) return
+                    val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                    if (!ok) throw IOException("Failed to compress capture bitmap to PNG")
+                    fos.flush()
+                    fos.fd.sync()
+                }
+            } else {
+                for (idx in tiles.indices) {
+                    coroutineContext.ensureActive()
+                    if (writeGeneration.get() != generation) return
+                    val bmp = tiles[idx].bitmap
+                    if (bmp.isRecycled) return
+                    val targetName = "${TILE_FILE_PREFIX}${idx}.png"
+                    val tileTmp = File(dir, "$targetName.tmp.$generation")
+                    val tileTarget = File(dir, targetName)
+                    tempImageFiles.add(tileTmp to tileTarget)
+                    FileOutputStream(tileTmp).use { fos ->
+                        if (bmp.isRecycled) return
+                        val ok = bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                        if (!ok) throw IOException("Failed to compress capture tile $idx to PNG")
+                        fos.flush()
+                        fos.fd.sync()
+                    }
+                }
             }
 
             coroutineContext.ensureActive()
@@ -214,22 +304,31 @@ object CaptureSessionStore {
             coroutineContext.ensureActive()
             synchronized(diskLock) {
                 if (writeGeneration.get() != generation) {
-                    captureTmp.delete()
-                    metaTmp.delete()
                     return
                 }
-                val captureTarget = File(dir, CAPTURE_FILE_NAME)
                 val metaTarget = File(dir, META_FILE_NAME)
                 // Delete old metadata first so an interrupted write fails closed instead of
                 // pairing a new screenshot with stale redaction coordinates.
                 if (metaTarget.exists()) {
                     metaTarget.delete()
                 }
-                atomicReplace(captureTmp, captureTarget)
+                // Remove stale single/multi image files before moving new generation in place.
+                val newTargetNames = tempImageFiles.mapTo(HashSet()) { it.second.name }
+                dir.listFiles()?.forEach { existing ->
+                    val isManagedImage = existing.name == CAPTURE_FILE_NAME ||
+                        (existing.name.startsWith(TILE_FILE_PREFIX) && existing.name.endsWith(".png"))
+                    if (isManagedImage && existing.name !in newTargetNames) {
+                        existing.delete()
+                    }
+                }
+
+                for ((tmpFile, targetFile) in tempImageFiles) {
+                    atomicReplace(tmpFile, targetFile)
+                }
                 try {
                     atomicReplace(metaTmp, metaTarget)
                 } catch (t: Throwable) {
-                    captureTarget.delete()
+                    tempImageFiles.forEach { (_, target) -> target.delete() }
                     throw t
                 }
             }
@@ -238,7 +337,9 @@ object CaptureSessionStore {
         } catch (_: Throwable) {
             // Best-effort L2 disk cache; never crash capture pipeline on storage failure.
         } finally {
-            if (captureTmp.exists()) captureTmp.delete()
+            tempImageFiles.forEach { (tmpFile, _) ->
+                if (tmpFile.exists()) tmpFile.delete()
+            }
             if (metaTmp.exists()) metaTmp.delete()
         }
     }
@@ -262,7 +363,8 @@ object CaptureSessionStore {
     private fun serializeMetadata(
         result: CaptureResult,
         imageWidth: Int,
-        imageHeight: Int
+        imageHeight: Int,
+        tileTops: List<Int>
     ): String {
         val root = JSONObject().apply {
             put("source", result.source.name)
@@ -272,6 +374,14 @@ object CaptureSessionStore {
             put("statusBarHeightPx", result.statusBarHeightPx)
             put("imageWidth", imageWidth)
             put("imageHeight", imageHeight)
+            put("isLongCapture", result.isLongCapture)
+            put("screenCount", result.screenCount)
+            put("reachedScrollEnd", result.reachedScrollEnd)
+            if (tileTops.size > 1) {
+                val arr = JSONArray()
+                tileTops.forEach { arr.put(it) }
+                put("tileTops", arr)
+            }
             if (result.warningMessage != null) {
                 put("warningMessage", result.warningMessage)
             }
@@ -309,7 +419,8 @@ object CaptureSessionStore {
     private data class ParsedMetadata(
         val result: CaptureResult,
         val imageWidth: Int,
-        val imageHeight: Int
+        val imageHeight: Int,
+        val tileTops: List<Int>
     )
 
     private fun parseMetadata(rawJson: String): ParsedMetadata? {
@@ -322,6 +433,16 @@ object CaptureSessionStore {
         val statusBarHeightPx = root.getInt("statusBarHeightPx")
         val imageWidth = root.optInt("imageWidth", -1)
         val imageHeight = root.optInt("imageHeight", -1)
+        val isLongCapture = root.optBoolean("isLongCapture", false)
+        val screenCount = root.optInt("screenCount", 1).coerceAtLeast(1)
+        val reachedScrollEnd = root.optBoolean("reachedScrollEnd", false)
+        val tileTops = root.optJSONArray("tileTops")?.let { arr ->
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    add(arr.getInt(i))
+                }
+            }
+        } ?: emptyList()
         val warningMessage = if (root.has("warningMessage") && !root.isNull("warningMessage")) {
             root.getString("warningMessage")
         } else {
@@ -342,10 +463,14 @@ object CaptureSessionStore {
                 statusBarHeightPx = statusBarHeightPx,
                 error = null,
                 warningMessage = warningMessage,
-                initialDocument = initialDocument
+                initialDocument = initialDocument,
+                isLongCapture = isLongCapture,
+                screenCount = screenCount,
+                reachedScrollEnd = reachedScrollEnd
             ),
             imageWidth = imageWidth,
-            imageHeight = imageHeight
+            imageHeight = imageHeight,
+            tileTops = tileTops
         )
     }
 

@@ -879,20 +879,39 @@ class LumaVeilGlRenderer(
 
     private fun uploadBitmapToBoundTexture(bitmap: Bitmap): Boolean {
         if (bitmap.isRecycled) return false
-        val uploadBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        val maxTexArr = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, maxTexArr, 0)
+        val maxTexSize = maxTexArr[0].takeIf { it >= 1024 } ?: 4096
+
+        val softwareBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             bitmap.config == Bitmap.Config.HARDWARE
         ) {
             bitmap.copy(Bitmap.Config.ARGB_8888, false)
         } else {
             bitmap
         } ?: return false
-        if (uploadBmp.isRecycled) return false
+        if (softwareBmp.isRecycled) return false
+
+        val uploadBmp = if (softwareBmp.width > maxTexSize || softwareBmp.height > maxTexSize) {
+            val downScale = min(
+                maxTexSize.toFloat() / softwareBmp.width.toFloat(),
+                maxTexSize.toFloat() / softwareBmp.height.toFloat()
+            )
+            val scaledW = (softwareBmp.width * downScale).roundToInt().coerceIn(1, maxTexSize)
+            val scaledH = (softwareBmp.height * downScale).roundToInt().coerceIn(1, maxTexSize)
+            Bitmap.createScaledBitmap(softwareBmp, scaledW, scaledH, true)
+        } else {
+            softwareBmp
+        }
         return try {
             GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, uploadBmp, 0)
             true
         } finally {
-            if (uploadBmp !== bitmap && !uploadBmp.isRecycled) {
+            if (uploadBmp !== softwareBmp && !uploadBmp.isRecycled) {
                 uploadBmp.recycle()
+            }
+            if (softwareBmp !== bitmap && !softwareBmp.isRecycled) {
+                softwareBmp.recycle()
             }
         }
     }

@@ -8,7 +8,26 @@ enum class CaptureSource(val displayName: String) {
     QUICK_SETTINGS_TILE("Quick Settings Tile"),
     SYSTEM_SHARE("System Share (No A11y)"),
     MANUAL_SELF_TEST("In-App Self-Test"),
-    ANIMATION_SANDBOX("LumaVeil Sandbox")
+    ANIMATION_SANDBOX("LumaVeil Sandbox"),
+    LONG_SANDBOX("Long Capture Sandbox")
+}
+
+/**
+ * A single vertical strip belonging to a normal or stitched long screenshot.
+ * `topPx` is measured in full original image coordinates starting at 0.
+ */
+data class CaptureTile(
+    val bitmap: Bitmap,
+    val topPx: Int
+) {
+    val width: Int
+        get() = bitmap.width
+
+    val height: Int
+        get() = bitmap.height
+
+    val bottomPx: Int
+        get() = topPx + bitmap.height
 }
 
 data class CaptureResult(
@@ -20,8 +39,31 @@ data class CaptureResult(
     val statusBarHeightPx: Int,
     val error: CaptureError? = null,
     val warningMessage: String? = null,
-    val initialDocument: EditorDocument? = null
-)
+    val initialDocument: EditorDocument? = null,
+    val tiles: List<CaptureTile> = emptyList(),
+    val isLongCapture: Boolean = false,
+    val screenCount: Int = 1,
+    val reachedScrollEnd: Boolean = false
+) {
+    val effectiveTiles: List<CaptureTile>
+        get() = when {
+            tiles.isNotEmpty() -> tiles
+            bitmap != null -> listOf(CaptureTile(bitmap = bitmap, topPx = 0))
+            else -> emptyList()
+        }
+
+    val imageWidth: Int
+        get() = effectiveTiles.firstOrNull()?.bitmap?.width ?: 0
+
+    val imageHeight: Int
+        get() = effectiveTiles.maxOfOrNull { it.bottomPx } ?: 0
+
+    val hasValidImage: Boolean
+        get() {
+            val list = effectiveTiles
+            return list.isNotEmpty() && list.all { !it.bitmap.isRecycled && it.bitmap.width > 0 && it.bitmap.height > 0 }
+        }
+}
 
 data class CaptureError(
     val code: String,

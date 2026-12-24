@@ -11,6 +11,7 @@ import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import com.safeshot.app.animation.RedactionExportStyle
 import com.safeshot.app.editor.RedactionPreviewRenderer
+import com.safeshot.app.model.CaptureTile
 import com.safeshot.app.model.EditorDocument
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -42,28 +43,47 @@ class MediaStoreSafeExporter(
         saveOriginal: Boolean,
         exportStyle: RedactionExportStyle,
         isDarkTheme: Boolean
+    ): Result<ExportResult> {
+        return exportTiles(
+            tiles = listOf(CaptureTile(bitmap = original, topPx = 0)),
+            document = document,
+            statusBarHeightPx = statusBarHeightPx,
+            saveOriginal = saveOriginal,
+            exportStyle = exportStyle,
+            isDarkTheme = isDarkTheme
+        )
+    }
+
+    override suspend fun exportTiles(
+        tiles: List<CaptureTile>,
+        document: EditorDocument,
+        statusBarHeightPx: Int,
+        saveOriginal: Boolean,
+        exportStyle: RedactionExportStyle,
+        isDarkTheme: Boolean
     ): Result<ExportResult> = withContext(Dispatchers.IO) {
+        if (tiles.isEmpty() || tiles.any { it.bitmap.isRecycled }) {
+            return@withContext Result.failure(IllegalArgumentException("Capture tiles are empty or recycled"))
+        }
+
+        val totalH = tiles.maxOf { it.bottomPx }
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val originalName = "SafeShot_orig_$timestamp.png"
         val redactedName = "SafeShot_$timestamp.png"
         val hasActiveRedactions = document.items.any { it.isEnabled }
         val hasStatusBarCrop = document.cropStatusBar &&
-            statusBarHeightPx in 1 until (original.height / 3)
+            statusBarHeightPx in 1 until (totalH / 3)
+        val singleBitmap = if (tiles.size == 1 && tiles[0].topPx == 0) tiles[0].bitmap else null
 
+        var tempOriginal: Bitmap? = null
         var redactedBitmap: Bitmap? = null
         try {
-            redactedBitmap = RedactionPreviewRenderer.renderFlattenedBitmap(
-                original = original,
-                document = document,
-                statusBarHeightPx = statusBarHeightPx,
-                exportStyle = exportStyle,
-                isDarkTheme = isDarkTheme
-            )
-
             // Dual-save mode with neither redactions nor status-bar crop: avoid writing two identical copies.
             if (saveOriginal && !hasActiveRedactions && !hasStatusBarCrop) {
+                val cleanBitmap = singleBitmap ?: RedactionPreviewRenderer.assembleUnredactedBitmap(tiles)
+                if (cleanBitmap !== singleBitmap) tempOriginal = cleanBitmap
                 val singleUri = savePngToGallery(
-                    bitmap = redactedBitmap,
+                    bitmap = cleanBitmap,
                     displayName = originalName,
                     relativePath = "${Environment.DIRECTORY_DCIM}/Screenshots"
                 )
@@ -72,15 +92,32 @@ class MediaStoreSafeExporter(
                 )
             }
 
+            // Save unredacted original first and recycle any assembled temp bitmap BEFORE rendering
+            // the flattened redacted copy so peak heap never holds two full-length long bitmaps.
             val originalUri = if (saveOriginal) {
-                savePngToGallery(
-                    bitmap = original,
+                val origToSave = singleBitmap ?: RedactionPreviewRenderer.assembleUnredactedBitmap(tiles)
+                if (origToSave !== singleBitmap) tempOriginal = origToSave
+                val uri = savePngToGallery(
+                    bitmap = origToSave,
                     displayName = originalName,
                     relativePath = "${Environment.DIRECTORY_DCIM}/Screenshots"
                 )
+                if (tempOriginal != null && !tempOriginal.isRecycled) {
+                    tempOriginal.recycle()
+                    tempOriginal = null
+                }
+                uri
             } else {
                 null
             }
+
+            redactedBitmap = RedactionPreviewRenderer.renderFlattenedBitmap(
+                tiles = tiles,
+                document = document,
+                statusBarHeightPx = statusBarHeightPx,
+                exportStyle = exportStyle,
+                isDarkTheme = isDarkTheme
+            )
 
             val redactedUri = savePngToGallery(
                 bitmap = redactedBitmap,
@@ -92,7 +129,10 @@ class MediaStoreSafeExporter(
         } catch (t: Throwable) {
             Result.failure(t)
         } finally {
-            if (redactedBitmap != null && redactedBitmap !== original && !redactedBitmap.isRecycled) {
+            if (tempOriginal != null && !tempOriginal.isRecycled) {
+                tempOriginal.recycle()
+            }
+            if (redactedBitmap != null && redactedBitmap !== singleBitmap && !redactedBitmap.isRecycled) {
                 redactedBitmap.recycle()
             }
         }
@@ -104,9 +144,25 @@ class MediaStoreSafeExporter(
         statusBarHeightPx: Int,
         exportStyle: RedactionExportStyle,
         isDarkTheme: Boolean
+    ): Result<ShareCacheExportResult> {
+        return exportTilesToCacheForShare(
+            tiles = listOf(CaptureTile(bitmap = original, topPx = 0)),
+            document = document,
+            statusBarHeightPx = statusBarHeightPx,
+            exportStyle = exportStyle,
+            isDarkTheme = isDarkTheme
+        )
+    }
+
+    override suspend fun exportTilesToCacheForShare(
+        tiles: List<CaptureTile>,
+        document: EditorDocument,
+        statusBarHeightPx: Int,
+        exportStyle: RedactionExportStyle,
+        isDarkTheme: Boolean
     ): Result<ShareCacheExportResult> = withContext(Dispatchers.IO) {
-        if (original.isRecycled) {
-            return@withContext Result.failure(IllegalArgumentException("Original bitmap is recycled"))
+        if (tiles.isEmpty() || tiles.any { it.bitmap.isRecycled }) {
+            return@withContext Result.failure(IllegalArgumentException("Capture tiles are empty or recycled"))
         }
 
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
@@ -121,7 +177,7 @@ class MediaStoreSafeExporter(
             }
 
             redactedBitmap = RedactionPreviewRenderer.renderFlattenedBitmap(
-                original = original,
+                tiles = tiles,
                 document = document,
                 statusBarHeightPx = statusBarHeightPx,
                 exportStyle = exportStyle,
@@ -150,7 +206,7 @@ class MediaStoreSafeExporter(
             }
             Result.failure(t)
         } finally {
-            if (redactedBitmap != null && redactedBitmap !== original && !redactedBitmap.isRecycled) {
+            if (redactedBitmap != null && !redactedBitmap.isRecycled) {
                 redactedBitmap.recycle()
             }
         }

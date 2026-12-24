@@ -84,7 +84,16 @@ private fun CaptureDebugScreen(
                         InfoRow("Elapsed / Delay", "${result.elapsedMs} ms (delay ${result.appliedDelayMs} ms)")
                         InfoRow(
                             "Resolution",
-                            result.bitmap?.let { "${it.width} × ${it.height} px" } ?: "None"
+                            if (result.hasValidImage) {
+                                val tileSuffix = if (result.effectiveTiles.size > 1) {
+                                    " (${result.effectiveTiles.size} tiles)"
+                                } else {
+                                    ""
+                                }
+                                "${result.imageWidth} × ${result.imageHeight} px$tileSuffix"
+                            } else {
+                                "None"
+                            }
                         )
                         InfoRow("Status Bar Height", "${result.statusBarHeightPx} px")
 

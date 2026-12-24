@@ -1,6 +1,10 @@
 package com.safeshot.app.animation
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
@@ -30,10 +34,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.safeshot.app.model.CaptureTile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import kotlin.math.abs
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Single screen-space redaction box descriptor passed to the shared transparent GLES30 mist layer.
@@ -90,6 +97,28 @@ fun RedactionMistOverlay(
     onFirstFrameReady: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val singleTile = remember(bitmap) { listOf(CaptureTile(bitmap = bitmap, topPx = 0)) }
+    RedactionMistOverlay(
+        tiles = singleTile,
+        viewportRect = viewportRect,
+        boxes = boxes,
+        isDarkTheme = isDarkTheme,
+        paused = paused,
+        onFirstFrameReady = onFirstFrameReady,
+        modifier = modifier
+    )
+}
+
+@Composable
+fun RedactionMistOverlay(
+    tiles: List<CaptureTile>,
+    viewportRect: RectF,
+    boxes: List<RedactionMistBox>,
+    isDarkTheme: Boolean,
+    paused: Boolean,
+    onFirstFrameReady: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     val latestOnFirstFrameReady by rememberUpdatedState(onFirstFrameReady)
     val lifecycleOwner = LocalLifecycleOwner.current
     var isLifecycleResumed by remember(lifecycleOwner) {
@@ -110,9 +139,9 @@ fun RedactionMistOverlay(
         }
     }
 
-    val renderer = remember(bitmap) {
+    val renderer = remember(tiles) {
         RedactionMistGlRenderer(
-            photoBitmap = bitmap,
+            tiles = tiles,
             onFirstFrameReady = { latestOnFirstFrameReady() }
         )
     }
@@ -171,9 +200,11 @@ fun RedactionMistOverlay(
 }
 
 private class RedactionMistGlRenderer(
-    private val photoBitmap: Bitmap,
+    private val tiles: List<CaptureTile>,
     private val onFirstFrameReady: () -> Unit
 ) {
+    private val totalImgWidth = tiles.firstOrNull()?.width?.coerceAtLeast(1) ?: 1
+    private val totalImgHeight = tiles.maxOfOrNull { it.bottomPx }?.coerceAtLeast(1) ?: 1
     private val lock = Object()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -262,6 +293,10 @@ private class RedactionMistGlRenderer(
         var vaoId = 0
         var vboId = 0
         var photoTexId = 0
+        var viewportSliceBitmap: Bitmap? = null
+        var lastSliceViewport: RectF? = null
+        var lastSliceViewW = -1
+        var lastSliceViewH = -1
 
         try {
             val st = synchronized(lock) { surfaceTexture } ?: return
@@ -318,37 +353,59 @@ private class RedactionMistGlRenderer(
             }
             EGL14.eglSwapInterval(eglDisplay, 1)
 
+            val maxTexArr = IntArray(1)
+            GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, maxTexArr, 0)
+            val maxTexSize = maxTexArr[0].takeIf { it >= 1024 } ?: 4096
+
             program = buildProgram(BOX_QUAD_VERT, REDACTION_BOX_FRAG)
             if (program == 0) {
                 Log.e(TAG, "Shader program build failed")
                 return
             }
 
-            // Upload screenshot Bitmap ONCE safely (convert HARDWARE bitmaps if ever encountered)
-            if (!photoBitmap.isRecycled) {
+            val singleTile = tiles.singleOrNull()
+            val useSinglePhotoTexture = singleTile != null &&
+                singleTile.topPx == 0 &&
+                !singleTile.bitmap.isRecycled &&
+                singleTile.width <= maxTexSize &&
+                singleTile.height <= maxTexSize
+
+            val texArr = IntArray(1)
+            GLES30.glGenTextures(1, texArr, 0)
+            photoTexId = texArr[0]
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, photoTexId)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+            val singlePhotoBitmap = if (useSinglePhotoTexture) singleTile?.bitmap else null
+            if (singlePhotoBitmap != null) {
                 val uploadBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                    photoBitmap.config == Bitmap.Config.HARDWARE
+                    singlePhotoBitmap.config == Bitmap.Config.HARDWARE
                 ) {
-                    photoBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                    singlePhotoBitmap.copy(Bitmap.Config.ARGB_8888, false)
                 } else {
-                    photoBitmap
+                    singlePhotoBitmap
                 }
-                val texArr = IntArray(1)
-                GLES30.glGenTextures(1, texArr, 0)
-                photoTexId = texArr[0]
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, photoTexId)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
                 if (uploadBmp != null && !uploadBmp.isRecycled) {
                     GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, uploadBmp, 0)
-                    if (uploadBmp !== photoBitmap) {
+                    if (uploadBmp !== singlePhotoBitmap) {
                         uploadBmp.recycle()
                     }
                 }
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            } else {
+                // Multi-tile / oversized long image: populate a lightweight 1x1 placeholder now,
+                // then upload an exact viewport-scoped slice lazily ONLY during Phase 2 Apparition.
+                val placeholder = ByteBuffer.allocateDirect(4)
+                    .put(byteArrayOf(30, 34, 42, -1))
+                    .apply { position(0) }
+                GLES30.glTexImage2D(
+                    GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, 1, 1, 0,
+                    GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, placeholder
+                )
             }
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
 
             val vaoArr = IntArray(1)
             val vboArr = IntArray(1)
@@ -447,16 +504,66 @@ private class RedactionMistGlRenderer(
                     GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, photoTexId)
                     GLES30.glUniform1i(uPhotoTex, 0)
 
+                    // For multi-tile / oversized long screenshots, lazily upload only the visible
+                    // viewport slice when a box is actively dissolving (Phase 2 Apparition).
+                    if (!useSinglePhotoTexture && boxes.any { it.mode > 0.5f }) {
+                        val prevVp = lastSliceViewport
+                        val viewportChanged = prevVp == null ||
+                            lastSliceViewW != w ||
+                            lastSliceViewH != h ||
+                            abs(prevVp.left - vp.left) > 0.5f ||
+                            abs(prevVp.top - vp.top) > 0.5f ||
+                            abs(prevVp.right - vp.right) > 0.5f ||
+                            abs(prevVp.bottom - vp.bottom) > 0.5f
+                        if (viewportChanged) {
+                            val maxSliceDim = min(maxTexSize, MAX_VIEWPORT_SLICE_DIM)
+                            val downScale = min(1f, maxSliceDim.toFloat() / maxOf(w, h).coerceAtLeast(1).toFloat())
+                            val sliceW = (w * downScale).roundToInt().coerceIn(1, maxSliceDim)
+                            val sliceH = (h * downScale).roundToInt().coerceIn(1, maxSliceDim)
+                            val existingSlice = viewportSliceBitmap
+                            val sliceBmp = if (existingSlice != null && !existingSlice.isRecycled &&
+                                existingSlice.width == sliceW && existingSlice.height == sliceH
+                            ) {
+                                existingSlice
+                            } else {
+                                existingSlice?.let { if (!it.isRecycled) it.recycle() }
+                                Bitmap.createBitmap(sliceW, sliceH, Bitmap.Config.ARGB_8888).also {
+                                    viewportSliceBitmap = it
+                                }
+                            }
+                            renderViewportSlice(
+                                target = sliceBmp,
+                                viewW = w,
+                                viewH = h,
+                                viewportRect = vp
+                            )
+                            GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, sliceBmp, 0)
+                            lastSliceViewport = RectF(vp)
+                            lastSliceViewW = w
+                            lastSliceViewH = h
+                        }
+                    }
+
                     GLES30.glUniform2f(uResolution, w.toFloat(), h.toFloat())
                     GLES30.glUniform1f(uTime, elapsedSec)
                     GLES30.glUniform1i(uIsDark, if (isDark) 1 else 0)
-                    GLES30.glUniform4f(
-                        uViewportRect,
-                        vp.left,
-                        vp.top,
-                        vp.width().coerceAtLeast(1f),
-                        vp.height().coerceAtLeast(1f)
-                    )
+                    if (useSinglePhotoTexture) {
+                        GLES30.glUniform4f(
+                            uViewportRect,
+                            vp.left,
+                            vp.top,
+                            vp.width().coerceAtLeast(1f),
+                            vp.height().coerceAtLeast(1f)
+                        )
+                    } else {
+                        GLES30.glUniform4f(
+                            uViewportRect,
+                            0f,
+                            0f,
+                            w.toFloat().coerceAtLeast(1f),
+                            h.toFloat().coerceAtLeast(1f)
+                        )
+                    }
 
                     GLES30.glBindVertexArray(vaoId)
 
@@ -492,6 +599,8 @@ private class RedactionMistGlRenderer(
         } catch (t: Throwable) {
             Log.e(TAG, "RedactionMistGL render loop crashed", t)
         } finally {
+            viewportSliceBitmap?.let { if (!it.isRecycled) it.recycle() }
+            viewportSliceBitmap = null
             if (program != 0) GLES30.glDeleteProgram(program)
             if (photoTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(photoTexId), 0)
             if (vaoId != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(vaoId), 0)
@@ -508,6 +617,44 @@ private class RedactionMistGlRenderer(
                 // Keep shared EGL_DEFAULT_DISPLAY alive for other active GL renderers.
                 EGL14.eglReleaseThread()
             }
+        }
+    }
+
+    private fun renderViewportSlice(
+        target: Bitmap,
+        viewW: Int,
+        viewH: Int,
+        viewportRect: RectF
+    ) {
+        val canvas = Canvas(target)
+        canvas.drawColor(Color.BLACK)
+        if (viewW <= 0 || viewH <= 0 || totalImgWidth <= 0 || totalImgHeight <= 0) return
+
+        val sxScale = target.width.toFloat() / viewW.toFloat()
+        val syScale = target.height.toFloat() / viewH.toFloat()
+        val imgToScreenScale = viewportRect.width() / totalImgWidth.toFloat()
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        val dst = RectF()
+        val src = Rect()
+
+        for (tile in tiles) {
+            if (tile.bitmap.isRecycled) continue
+            val screenTop = viewportRect.top + tile.topPx * imgToScreenScale
+            val screenBottom = viewportRect.top + tile.bottomPx * imgToScreenScale
+            if (screenBottom <= 0f || screenTop >= viewH.toFloat()) continue
+
+            val screenLeft = viewportRect.left
+            val screenRight = viewportRect.left + tile.width * imgToScreenScale
+            if (screenRight <= 0f || screenLeft >= viewW.toFloat()) continue
+
+            src.set(0, 0, tile.width, tile.height)
+            dst.set(
+                screenLeft * sxScale,
+                screenTop * syScale,
+                screenRight * sxScale,
+                screenBottom * syScale
+            )
+            canvas.drawBitmap(tile.bitmap, src, dst, paint)
         }
     }
 
@@ -554,6 +701,7 @@ private class RedactionMistGlRenderer(
 
     companion object {
         private const val TAG = "RedactionMistGL"
+        private const val MAX_VIEWPORT_SLICE_DIM = 1440
 
         /**
          * Positions each box's tight screen-space quad in NDC (top-left origin matching Compose).

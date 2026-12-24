@@ -4,8 +4,10 @@ import android.graphics.Bitmap
 import android.graphics.RectF
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -17,6 +19,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,7 +37,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
@@ -42,10 +48,12 @@ import androidx.compose.ui.unit.dp
 import com.safeshot.app.animation.RedactionMistBox
 import com.safeshot.app.animation.RedactionMistOverlay
 import com.safeshot.app.animation.RedactionMistSnapshotState
+import com.safeshot.app.model.CaptureTile
 import com.safeshot.app.model.EditorDocument
 import com.safeshot.app.model.RedactionItem
 import com.safeshot.app.model.RedactionSource
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -53,7 +61,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private enum class CornerHandle { NW, NE, SW, SE }
+private enum class ResizeHandle { NW, NE, SW, SE, N, S }
 
 /**
  * Per-box LumaVeil animation state:
@@ -73,7 +81,7 @@ private class BoxAnimState(
 private sealed class ActiveGesture {
     data class Resize(
         val itemId: String,
-        val handle: CornerHandle,
+        val handle: ResizeHandle,
         val startScreenPt: Offset,
         val startImagePt: Offset,
         val origBounds: RectF,
@@ -81,13 +89,31 @@ private sealed class ActiveGesture {
         var resizing: Boolean = false
     ) : ActiveGesture()
 
-    data class PressItem(
+    data class PressSelectedItem(
+        val itemId: String,
+        val startScreenPt: Offset,
+        val startImagePt: Offset,
+        val origBounds: RectF,
+        var dragging: Boolean = false
+    ) : ActiveGesture()
+
+    data class PressUnselectedItem(
         val itemId: String,
         val wasEnabled: Boolean,
         val startScreenPt: Offset,
         val startImagePt: Offset,
         val origBounds: RectF,
-        var dragging: Boolean = false
+        var lastScreenPt: Offset = startScreenPt,
+        var mode: UnselectedMode = UnselectedMode.PENDING
+    ) : ActiveGesture()
+
+    data class PendingEmptySpace(
+        val startScreenPt: Offset,
+        val startImagePt: Offset,
+        val canDrawAtStart: Boolean,
+        var lastScreenPt: Offset = startScreenPt,
+        var currentImagePt: Offset = startImagePt,
+        var mode: EmptyMode = EmptyMode.PENDING
     ) : ActiveGesture()
 
     data class DrawManual(
@@ -95,57 +121,24 @@ private sealed class ActiveGesture {
         val startImagePt: Offset,
         var currentImagePt: Offset
     ) : ActiveGesture()
+
+    data class PinchZoomPan(
+        var lastCentroid: Offset,
+        var lastSpan: Float
+    ) : ActiveGesture()
 }
 
-private data class ViewportTransform(
-    val left: Float,
-    val top: Float,
-    val width: Float,
-    val height: Float,
-    val scale: Float
-) {
-    fun screenToImage(pt: Offset, imgW: Int, imgH: Int): Offset {
-        val ix = ((pt.x - left) / scale).coerceIn(0f, imgW.toFloat())
-        val iy = ((pt.y - top) / scale).coerceIn(0f, imgH.toFloat())
-        return Offset(ix, iy)
-    }
+private enum class UnselectedMode { PENDING, SCROLL, MOVE_BOX }
+private enum class EmptyMode { PENDING, SCROLL, DRAW }
 
-    fun imageRectToScreen(r: RectF): RectF {
-        return RectF(
-            left + r.left * scale,
-            top + r.top * scale,
-            left + r.right * scale,
-            top + r.bottom * scale
-        )
-    }
-
-    fun containsScreenPoint(pt: Offset): Boolean {
-        return pt.x in left..(left + width) && pt.y in top..(top + height)
-    }
-}
-
-private fun computeFitTransform(canvasSize: IntSize, imgW: Int, imgH: Int): ViewportTransform {
-    if (canvasSize.width <= 0 || canvasSize.height <= 0 || imgW <= 0 || imgH <= 0) {
-        return ViewportTransform(0f, 0f, 1f, 1f, 1f)
-    }
-    val scale = min(
-        canvasSize.width.toFloat() / imgW.toFloat(),
-        canvasSize.height.toFloat() / imgH.toFloat()
-    )
-    val drawW = imgW * scale
-    val drawH = imgH * scale
-    val left = (canvasSize.width - drawW) / 2f
-    val top = (canvasSize.height - drawH) / 2f
-    return ViewportTransform(left, top, drawW, drawH, scale)
-}
+private fun LongScrollGestureMath.CanvasViewportTransform.screenToImageOffset(
+    pt: Offset,
+    imgW: Int,
+    imgH: Int
+): Offset = Offset(screenToImageX(pt.x, imgW), screenToImageY(pt.y, imgH))
 
 /**
- * Layer 2 LumaVeil Editor Canvas:
- * - Active redaction boxes play authentic LumaVeil Phase 1 flowing 3-wave mist + honeycomb prism dots.
- * - Tapping an active box triggers full 4-effect center-outward Phase 2 Apparition dissolve (`380ms`)
- *   with real screenshot UV refraction, luminance contour, Color Dodge bloom, and honeycomb pockets.
- * - Tapping a cancelled box to re-redact (or drawing a new manual box) blooms back via Phase 1 (`240ms`).
- * - Minimalist rounded L-shaped viewfinder corner brackets sync with `isDarkTheme` and act as resize handles.
+ * Single-bitmap backwards-compatible wrapper around tiled `EditorCanvas`.
  */
 @Composable
 fun EditorCanvas(
@@ -164,12 +157,69 @@ fun EditorCanvas(
     onRevertBoundsPreview: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+    val singleTile = remember(bitmap) { listOf(CaptureTile(bitmap = bitmap, topPx = 0)) }
+    EditorCanvas(
+        tiles = singleTile,
+        document = document,
+        selectedId = selectedId,
+        statusBarHeightPx = statusBarHeightPx,
+        isPreviewSolid = isPreviewSolid,
+        isDarkTheme = isDarkTheme,
+        isVeilPlaying = isVeilPlaying,
+        onSelectItem = onSelectItem,
+        onToggleItem = onToggleItem,
+        onAddManualItem = onAddManualItem,
+        onPreviewBoundsChange = onPreviewBoundsChange,
+        onCommitBoundsChange = onCommitBoundsChange,
+        onRevertBoundsPreview = onRevertBoundsPreview,
+        modifier = modifier
+    )
+}
+
+/**
+ * Layer 2 LumaVeil Editor Canvas (Single & Tiled Long Screenshots):
+ * - Renders only tiles overlapping the active viewport at crisp 1:1 native resolution (avoids
+ *   Android's 100MB RecordingCanvas limit and GL_MAX_TEXTURE_SIZE blackouts).
+ * - In scrollable long-image mode, applies a `±25°` narrow vertical scroll cone (`12dp` sample
+ *   distance) so vertical swipes scroll smoothly with momentum while outer-fan horizontal AND
+ *   diagonal strokes directly draw single-line or multi-line redaction boxes.
+ * - Selected boxes expose 4 corners + top/bottom edge resize handles; unselected boxes yield to
+ *   vertical-cone scrolling while preserving tap-to-toggle.
+ * - Dual-finger pinch-to-zoom & pan work globally in both single and long-screenshot modes.
+ */
+@Composable
+fun EditorCanvas(
+    tiles: List<CaptureTile>,
+    document: EditorDocument,
+    selectedId: String?,
+    statusBarHeightPx: Int,
+    isPreviewSolid: Boolean,
+    isDarkTheme: Boolean,
+    isVeilPlaying: Boolean,
+    onSelectItem: (String?) -> Unit,
+    onToggleItem: (String) -> Unit,
+    onAddManualItem: (RectF) -> Unit,
+    onPreviewBoundsChange: (String, RectF) -> Unit,
+    onCommitBoundsChange: () -> Unit,
+    onRevertBoundsPreview: () -> Unit = {},
+    animateIntroScrollToTop: Boolean = false,
+    introReplayKey: Int = 0,
+    modifier: Modifier = Modifier
+) {
+    val cachedTiles = remember(tiles) {
+        tiles.filter { !it.bitmap.isRecycled && it.width > 0 && it.height > 0 }
+            .map { tile -> tile to tile.bitmap.asImageBitmap() }
+    }
+    val imgW = remember(tiles) { tiles.firstOrNull()?.width?.coerceAtLeast(1) ?: 1 }
+    val imgH = remember(tiles) { tiles.maxOfOrNull { it.bottomPx }?.coerceAtLeast(1) ?: 1 }
+
     val density = LocalDensity.current
     val densityScalar = density.density
     val tapSlopPx = with(density) { 8.dp.toPx() }
+    val coneSampleSlopPx = with(density) { 12.dp.toPx() }
     val drawMinSlopPx = with(density) { 10.dp.toPx() }
     val handleHitRadiusPx = with(density) { 24.dp.toPx() }
+    val edgeHandleHitRadiusPx = with(density) { 20.dp.toPx() }
     val minHandleHitRadiusPx = with(density) { 10.dp.toPx() }
     val bracketOutsetSelectedPx = with(density) { 4.dp.toPx() }
 
@@ -185,7 +235,79 @@ fun EditorCanvas(
 
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var draftRectImage by remember { mutableStateOf<RectF?>(null) }
-    var mistGlReady by remember(bitmap) { mutableStateOf(false) }
+    var mistGlReady by remember(tiles) { mutableStateOf(false) }
+
+    // Viewport pan / zoom / scroll state (always clamped against current canvasSize & image size)
+    var zoom by remember(tiles) { mutableFloatStateOf(1f) }
+    var panX by remember(tiles) { mutableFloatStateOf(0f) }
+    var scrollY by remember(tiles) { mutableFloatStateOf(0f) }
+    var lastScrollInteractionMs by remember(tiles) { mutableLongStateOf(0L) }
+    val scrollbarAlpha = remember(tiles) { Animatable(0f) }
+
+    val uiScope = rememberCoroutineScope()
+    var activeMotionJob by remember(tiles) { mutableStateOf<Job?>(null) }
+    var introPlayedKey by remember(tiles) { mutableStateOf(-1) }
+
+    fun cancelActiveViewportMotion() {
+        activeMotionJob?.cancel()
+        activeMotionJob = null
+    }
+
+    fun markScrollActivity() {
+        lastScrollInteractionMs = System.currentTimeMillis()
+        uiScope.launch {
+            if (scrollbarAlpha.value < 0.95f) {
+                scrollbarAlpha.snapTo(1f)
+            }
+        }
+    }
+
+    LaunchedEffect(lastScrollInteractionMs) {
+        if (lastScrollInteractionMs <= 0L) return@LaunchedEffect
+        delay(850L)
+        scrollbarAlpha.animateTo(0f, tween(durationMillis = 280, easing = LinearEasing))
+    }
+
+    // Smooth 400ms FastOutSlowIn scroll-to-top when entering from finished long capture / sandbox
+    LaunchedEffect(tiles, animateIntroScrollToTop, introReplayKey, canvasSize) {
+        if (!animateIntroScrollToTop || canvasSize.width <= 0 || canvasSize.height <= 0) return@LaunchedEffect
+        if (introPlayedKey == introReplayKey) return@LaunchedEffect
+        val initTransform = LongScrollGestureMath.computeViewportTransform(
+            canvasW = canvasSize.width,
+            canvasH = canvasSize.height,
+            imgW = imgW,
+            imgH = imgH,
+            zoom = 1f,
+            panX = 0f,
+            scrollY = 0f
+        )
+        introPlayedKey = introReplayKey
+        if (initTransform.maxScrollY <= 1f) return@LaunchedEffect
+
+        cancelActiveViewportMotion()
+        zoom = 1f
+        panX = 0f
+        scrollY = initTransform.maxScrollY
+        markScrollActivity()
+
+        val anim = Animatable(initTransform.maxScrollY)
+        activeMotionJob = uiScope.launch {
+            try {
+                anim.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(
+                        durationMillis = 400,
+                        easing = FastOutSlowInEasing
+                    )
+                ) {
+                    scrollY = value.coerceIn(0f, initTransform.maxScrollY)
+                }
+                scrollY = 0f
+            } finally {
+                markScrollActivity()
+            }
+        }
+    }
 
     LaunchedEffect(isPreviewSolid) {
         if (isPreviewSolid) {
@@ -193,14 +315,14 @@ fun EditorCanvas(
         }
     }
 
-    val boxAnimScope = rememberCoroutineScope()
-    val boxAnimMap = remember(bitmap) {
+    val boxAnimMap = remember(tiles) {
         mutableStateMapOf<String, BoxAnimState>()
     }
-    var initializedFirstBatch by remember(bitmap) { mutableStateOf(false) }
+    var initializedFirstBatch by remember(tiles) { mutableStateOf(false) }
 
-    DisposableEffect(bitmap) {
+    DisposableEffect(tiles) {
         onDispose {
+            cancelActiveViewportMotion()
             boxAnimMap.values.forEach { it.animJob?.cancel() }
             boxAnimMap.clear()
         }
@@ -227,7 +349,7 @@ fun EditorCanvas(
                 )
                 boxAnimMap[item.id] = created
                 if (animateNew) {
-                    created.animJob = boxAnimScope.launch {
+                    created.animJob = uiScope.launch {
                         created.isPhase2 = false
                         created.progress.animateTo(
                             targetValue = 1f,
@@ -239,8 +361,7 @@ fun EditorCanvas(
                 existing.lastEnabled = item.isEnabled
                 existing.animJob?.cancel()
                 val targetPhase2 = !item.isEnabled
-                existing.animJob = boxAnimScope.launch {
-                    // Reset progress before flipping phase so Compose never renders a 1-frame pop/blink
+                existing.animJob = uiScope.launch {
                     existing.progress.snapTo(0f)
                     existing.isPhase2 = targetPhase2
                     existing.progress.animateTo(
@@ -259,10 +380,21 @@ fun EditorCanvas(
         }
     }
 
-    val imgW = bitmap.width
-    val imgH = bitmap.height
     val effectiveStatusBarPx = if (statusBarHeightPx in 1 until (imgH / 3)) statusBarHeightPx else 0
-    val transform = computeFitTransform(canvasSize, imgW, imgH)
+
+    fun currentTransform(): LongScrollGestureMath.CanvasViewportTransform {
+        return LongScrollGestureMath.computeViewportTransform(
+            canvasW = canvasSize.width,
+            canvasH = canvasSize.height,
+            imgW = imgW,
+            imgH = imgH,
+            zoom = zoom,
+            panX = panX,
+            scrollY = scrollY
+        )
+    }
+
+    val transform = currentTransform()
     val viewportRect = RectF(
         transform.left,
         transform.top,
@@ -271,15 +403,18 @@ fun EditorCanvas(
     )
 
     SideEffect {
-        if (canvasSize.width > 0 && canvasSize.height > 0 && transform.scale > 0.05f) {
-            RedactionMistSnapshotState.lastScreenScale = transform.scale
+        if (canvasSize.width > 0 && canvasSize.height > 0 && transform.baseScale > 0.05f) {
+            RedactionMistSnapshotState.lastScreenScale = transform.baseScale
             RedactionMistSnapshotState.lastBitmapWidth = imgW
             RedactionMistSnapshotState.lastBitmapHeight = imgH
         }
     }
 
-    // Collect active Phase 1 or mid-Apparition Phase 2 boxes for the shared GLES30 mist layer
+    // Collect ONLY visible active Phase 1 or mid-Apparition Phase 2 boxes for the GLES30 mist layer
+    val cullPadPx = 36f * densityScalar
     val mistBoxes = if (!isPreviewSolid && canvasSize.width > 0 && canvasSize.height > 0) {
+        val viewW = canvasSize.width.toFloat()
+        val viewH = canvasSize.height.toFloat()
         document.items.mapNotNull { item ->
             val anim = boxAnimMap[item.id]
             val isPhase2 = anim?.isPhase2 ?: !item.isEnabled
@@ -287,6 +422,11 @@ fun EditorCanvas(
             if (isPhase2 && prog >= 0.995f) return@mapNotNull null
 
             val sr = transform.imageRectToScreen(item.bounds)
+            if (sr.bottom < -cullPadPx || sr.top > viewH + cullPadPx ||
+                sr.right < -cullPadPx || sr.left > viewW + cullPadPx
+            ) {
+                return@mapNotNull null
+            }
             val cornerR = (min(sr.width(), sr.height()) * 0.24f)
                 .coerceIn(4f * densityScalar, 14f * densityScalar)
             RedactionMistBox(
@@ -309,41 +449,62 @@ fun EditorCanvas(
             .fillMaxSize()
             .onSizeChanged { canvasSize = it }
     ) {
-        // Layer A: Base screenshot + status bar crop overlay + zero-flicker static mist fallback
+        // Layer A: Tiled base screenshot (viewport-culled) + status bar crop overlay + static mist fallback
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val drawTransform = computeFitTransform(
-                IntSize(size.width.roundToInt(), size.height.roundToInt()),
-                imgW,
-                imgH
+            val drawTransform = LongScrollGestureMath.computeViewportTransform(
+                canvasW = size.width.roundToInt(),
+                canvasH = size.height.roundToInt(),
+                imgW = imgW,
+                imgH = imgH,
+                zoom = zoom,
+                panX = panX,
+                scrollY = scrollY
             )
 
-            drawImage(
-                image = imageBitmap,
-                dstOffset = IntOffset(drawTransform.left.roundToInt(), drawTransform.top.roundToInt()),
-                dstSize = IntSize(drawTransform.width.roundToInt(), drawTransform.height.roundToInt())
-            )
+            val dstLeft = drawTransform.left.roundToInt()
+            val dstRight = (drawTransform.left + drawTransform.width).roundToInt()
+            val dstWidth = (dstRight - dstLeft).coerceAtLeast(1)
+
+            for ((tile, tileImageBitmap) in cachedTiles) {
+                if (tile.bitmap.isRecycled) continue
+                val tileTopScreen = drawTransform.top + tile.topPx * drawTransform.scale
+                val tileBottomScreen = drawTransform.top + tile.bottomPx * drawTransform.scale
+                if (tileBottomScreen < -2f || tileTopScreen > size.height + 2f) continue
+
+                val dstTop = tileTopScreen.roundToInt()
+                val dstBottom = tileBottomScreen.roundToInt()
+                val dstH = (dstBottom - dstTop).coerceAtLeast(1)
+                drawImage(
+                    image = tileImageBitmap,
+                    dstOffset = IntOffset(dstLeft, dstTop),
+                    dstSize = IntSize(dstWidth, dstH)
+                )
+            }
 
             if (document.cropStatusBar && effectiveStatusBarPx > 0) {
                 val cropScreenH = effectiveStatusBarPx * drawTransform.scale
-                if (isPreviewSolid) {
-                    drawRect(
-                        color = Color.Black,
-                        topLeft = Offset(drawTransform.left, drawTransform.top),
-                        size = Size(drawTransform.width, cropScreenH)
-                    )
-                } else {
-                    drawRect(
-                        color = Color(0xA6000000),
-                        topLeft = Offset(drawTransform.left, drawTransform.top),
-                        size = Size(drawTransform.width, cropScreenH)
-                    )
-                    drawLine(
-                        color = Color(0xFF60A5FA),
-                        start = Offset(drawTransform.left, drawTransform.top + cropScreenH),
-                        end = Offset(drawTransform.left + drawTransform.width, drawTransform.top + cropScreenH),
-                        strokeWidth = 2.dp.toPx(),
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f)
-                    )
+                val cropBottom = drawTransform.top + cropScreenH
+                if (cropBottom > 0f && drawTransform.top < size.height) {
+                    if (isPreviewSolid) {
+                        drawRect(
+                            color = Color.Black,
+                            topLeft = Offset(drawTransform.left, drawTransform.top),
+                            size = Size(drawTransform.width, cropScreenH)
+                        )
+                    } else {
+                        drawRect(
+                            color = Color(0xA6000000),
+                            topLeft = Offset(drawTransform.left, drawTransform.top),
+                            size = Size(drawTransform.width, cropScreenH)
+                        )
+                        drawLine(
+                            color = Color(0xFF60A5FA),
+                            start = Offset(drawTransform.left, cropBottom),
+                            end = Offset(drawTransform.left + drawTransform.width, cropBottom),
+                            strokeWidth = 2.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f)
+                        )
+                    }
                 }
             }
 
@@ -352,6 +513,7 @@ fun EditorCanvas(
                 document.items.forEach { item ->
                     if (!item.isEnabled) return@forEach
                     val sr = drawTransform.imageRectToScreen(item.bounds)
+                    if (sr.bottom < -cullPadPx || sr.top > size.height + cullPadPx) return@forEach
                     RedactionPreviewRenderer.drawStaticMistBox(
                         canvas = nativeCanvas,
                         rect = sr,
@@ -363,10 +525,10 @@ fun EditorCanvas(
             }
         }
 
-        // Layer B: Shared transparent OpenGL ES 3.0 Phase 1 flowing mist + full 4-effect Phase 2 Apparition
+        // Layer B: Shared transparent OpenGL ES 3.0 Phase 1 flowing mist + viewport-sliced Phase 2 Apparition
         if (!isPreviewSolid) {
             RedactionMistOverlay(
-                bitmap = bitmap,
+                tiles = tiles,
                 viewportRect = viewportRect,
                 boxes = mistBoxes,
                 isDarkTheme = isDarkTheme,
@@ -376,49 +538,72 @@ fun EditorCanvas(
             )
         }
 
-        // Layer C: Interactive gesture layer + minimalist L-shaped viewfinder corner brackets
+        // Layer C: Unified gesture layer + frosted glass chrome + subtle edge scrollbar
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(bitmap, effectiveStatusBarPx) {
+                .pointerInput(tiles, effectiveStatusBarPx) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         if (latestPreviewSolid) return@awaitEachGesture
 
-                        val curTransform = computeFitTransform(canvasSize, imgW, imgH)
-                        if (!curTransform.containsScreenPoint(down.position)) return@awaitEachGesture
+                        cancelActiveViewportMotion()
+
+                        val initialTransform = currentTransform()
+                        if (!initialTransform.containsScreenPoint(down.position.x, down.position.y)) {
+                            return@awaitEachGesture
+                        }
 
                         val doc = latestDoc
                         val minImageY = if (doc.cropStatusBar) effectiveStatusBarPx.toFloat() else 0f
                         val startScreenPt = down.position
-                        val startImagePt = curTransform.screenToImage(startScreenPt, imgW, imgH)
+                        val startImagePt = initialTransform.screenToImageOffset(startScreenPt, imgW, imgH)
+                        val canScrollV = initialTransform.canScrollVertically
 
-                        // 1. Check 4 corner resize handles of currently selected active block
-                        var gesture: ActiveGesture? = null
+                        // 1. Check 4 corner handles + top/bottom edge midpoint handles of currently selected active box
+                        var activeGesture: ActiveGesture? = null
                         val selectedItem = doc.items.firstOrNull { it.id == latestSelectedId && it.isEnabled }
                         if (selectedItem != null) {
-                            val sr = curTransform.imageRectToScreen(selectedItem.bounds)
-                            val dynamicHandleRadius = min(
+                            val sr = initialTransform.imageRectToScreen(selectedItem.bounds)
+                            val dynamicCornerRadius = min(
                                 handleHitRadiusPx,
-                                max(minHandleHitRadiusPx, min(sr.width(), sr.height()) * 0.32f)
+                                max(minHandleHitRadiusPx, min(sr.width(), sr.height()) * 0.34f)
                             )
                             val corners = listOf(
-                                CornerHandle.NW to Offset(sr.left - bracketOutsetSelectedPx, sr.top - bracketOutsetSelectedPx),
-                                CornerHandle.NE to Offset(sr.right + bracketOutsetSelectedPx, sr.top - bracketOutsetSelectedPx),
-                                CornerHandle.SW to Offset(sr.left - bracketOutsetSelectedPx, sr.bottom + bracketOutsetSelectedPx),
-                                CornerHandle.SE to Offset(sr.right + bracketOutsetSelectedPx, sr.bottom + bracketOutsetSelectedPx)
+                                ResizeHandle.NW to Offset(sr.left - bracketOutsetSelectedPx, sr.top - bracketOutsetSelectedPx),
+                                ResizeHandle.NE to Offset(sr.right + bracketOutsetSelectedPx, sr.top - bracketOutsetSelectedPx),
+                                ResizeHandle.SW to Offset(sr.left - bracketOutsetSelectedPx, sr.bottom + bracketOutsetSelectedPx),
+                                ResizeHandle.SE to Offset(sr.right + bracketOutsetSelectedPx, sr.bottom + bracketOutsetSelectedPx)
                             )
                             val hitCorner = corners.minByOrNull { (_, pos) ->
                                 hypot(startScreenPt.x - pos.x, startScreenPt.y - pos.y)
                             }
-                            if (hitCorner != null &&
-                                hypot(startScreenPt.x - hitCorner.second.x, startScreenPt.y - hitCorner.second.y) <= dynamicHandleRadius
-                            ) {
+                            val hitHandle: ResizeHandle? = when {
+                                hitCorner != null &&
+                                    hypot(startScreenPt.x - hitCorner.second.x, startScreenPt.y - hitCorner.second.y) <= dynamicCornerRadius -> {
+                                    hitCorner.first
+                                }
+                                sr.width() >= 44f * densityScalar -> {
+                                    val edgeRadius = min(edgeHandleHitRadiusPx, max(minHandleHitRadiusPx, sr.height() * 0.28f))
+                                    val topMid = Offset(sr.centerX(), sr.top - bracketOutsetSelectedPx * 0.5f)
+                                    val botMid = Offset(sr.centerX(), sr.bottom + bracketOutsetSelectedPx * 0.5f)
+                                    val dTop = hypot(startScreenPt.x - topMid.x, startScreenPt.y - topMid.y)
+                                    val dBot = hypot(startScreenPt.x - botMid.x, startScreenPt.y - botMid.y)
+                                    when {
+                                        dTop <= edgeRadius && dTop <= dBot -> ResizeHandle.N
+                                        dBot <= edgeRadius -> ResizeHandle.S
+                                        else -> null
+                                    }
+                                }
+                                else -> null
+                            }
+
+                            if (hitHandle != null) {
                                 val tapInsideBox = startScreenPt.x in (sr.left - 8f)..(sr.right + 8f) &&
                                     startScreenPt.y in (sr.top - 8f)..(sr.bottom + 8f)
-                                gesture = ActiveGesture.Resize(
+                                activeGesture = ActiveGesture.Resize(
                                     itemId = selectedItem.id,
-                                    handle = hitCorner.first,
+                                    handle = hitHandle,
                                     startScreenPt = startScreenPt,
                                     startImagePt = startImagePt,
                                     origBounds = RectF(selectedItem.bounds),
@@ -428,51 +613,159 @@ fun EditorCanvas(
                         }
 
                         // 2. Check hit on any existing redaction block (top-most first)
-                        if (gesture == null) {
+                        if (activeGesture == null) {
                             val hitItem = doc.items.asReversed().firstOrNull { item ->
-                                val sr = curTransform.imageRectToScreen(item.bounds)
+                                val sr = initialTransform.imageRectToScreen(item.bounds)
                                 startScreenPt.x in (sr.left - 8f)..(sr.right + 8f) &&
                                     startScreenPt.y in (sr.top - 8f)..(sr.bottom + 8f)
                             }
                             if (hitItem != null) {
-                                gesture = ActiveGesture.PressItem(
-                                    itemId = hitItem.id,
-                                    wasEnabled = hitItem.isEnabled,
+                                activeGesture = if (hitItem.id == latestSelectedId && hitItem.isEnabled) {
+                                    ActiveGesture.PressSelectedItem(
+                                        itemId = hitItem.id,
+                                        startScreenPt = startScreenPt,
+                                        startImagePt = startImagePt,
+                                        origBounds = RectF(hitItem.bounds)
+                                    )
+                                } else {
+                                    ActiveGesture.PressUnselectedItem(
+                                        itemId = hitItem.id,
+                                        wasEnabled = hitItem.isEnabled,
+                                        startScreenPt = startScreenPt,
+                                        startImagePt = startImagePt,
+                                        origBounds = RectF(hitItem.bounds)
+                                    )
+                                }
+                            }
+                        }
+
+                        // 3. Empty space -> vertical cone scroll arbitration (when scrollable) or direct draw
+                        if (activeGesture == null) {
+                            val canDrawAtStart = !(doc.cropStatusBar && startImagePt.y < minImageY)
+                            activeGesture = if (canScrollV) {
+                                ActiveGesture.PendingEmptySpace(
                                     startScreenPt = startScreenPt,
                                     startImagePt = startImagePt,
-                                    origBounds = RectF(hitItem.bounds)
+                                    canDrawAtStart = canDrawAtStart
+                                )
+                            } else {
+                                if (!canDrawAtStart) return@awaitEachGesture
+                                ActiveGesture.DrawManual(
+                                    startScreenPt = startScreenPt,
+                                    startImagePt = startImagePt,
+                                    currentImagePt = startImagePt
                                 )
                             }
                         }
 
-                        // 3. Empty area -> draw new manual block
-                        if (gesture == null) {
-                            if (doc.cropStatusBar && startImagePt.y < minImageY) {
-                                return@awaitEachGesture
-                            }
-                            gesture = ActiveGesture.DrawManual(
-                                startScreenPt = startScreenPt,
-                                startImagePt = startImagePt,
-                                currentImagePt = startImagePt
-                            )
-                        }
-
-                        val activeGesture = gesture ?: return@awaitEachGesture
+                        var gesture: ActiveGesture = activeGesture
                         down.consume()
+
+                        val velocityTracker = VelocityTracker()
+                        velocityTracker.addPosition(down.uptimeMillis, down.position)
 
                         val minBoxW = max(60f, imgW * 0.06f)
                         val minBoxH = max(40f, imgW * 0.032f)
                         var completedNormally = false
 
+                        fun launchVerticalFling(velocityY: Float) {
+                            val t = currentTransform()
+                            if (t.maxScrollY <= 1f || abs(velocityY) < 140f) return
+                            cancelActiveViewportMotion()
+                            val anim = Animatable(scrollY)
+                            activeMotionJob = uiScope.launch {
+                                try {
+                                    anim.animateDecay(
+                                        initialVelocity = -velocityY,
+                                        animationSpec = exponentialDecay(frictionMultiplier = 1.65f)
+                                    ) {
+                                        val maxY = currentTransform().maxScrollY
+                                        val clamped = value.coerceIn(0f, maxY)
+                                        scrollY = clamped
+                                        if ((clamped <= 0f && velocity < 0f) || (clamped >= maxY && velocity > 0f)) {
+                                            cancelActiveViewportMotion()
+                                        }
+                                    }
+                                } finally {
+                                    markScrollActivity()
+                                }
+                            }
+                        }
+
+                        fun revertPendingPreviewIfAny(g: ActiveGesture) {
+                            when (g) {
+                                is ActiveGesture.Resize -> if (g.resizing) latestOnRevertBoundsPreview()
+                                is ActiveGesture.PressSelectedItem -> if (g.dragging) latestOnRevertBoundsPreview()
+                                is ActiveGesture.PressUnselectedItem -> if (g.mode == UnselectedMode.MOVE_BOX) latestOnRevertBoundsPreview()
+                                else -> Unit
+                            }
+                        }
+
                         try {
                             while (true) {
                                 val event = awaitPointerEvent()
+                                val pressedChanges = event.changes.filter { it.pressed }
+
+                                // Global 2-finger pinch-to-zoom + pan takes precedence over any single-finger state
+                                if (pressedChanges.size >= 2) {
+                                    val (centroid, span) = computeCentroidAndSpan(pressedChanges)
+                                    if (gesture !is ActiveGesture.PinchZoomPan) {
+                                        draftRectImage = null
+                                        revertPendingPreviewIfAny(gesture)
+                                        gesture = ActiveGesture.PinchZoomPan(
+                                            lastCentroid = centroid,
+                                            lastSpan = span
+                                        )
+                                    } else {
+                                        val g = gesture as ActiveGesture.PinchZoomPan
+                                        val zoomFactor = if (g.lastSpan > 12f && span > 12f) {
+                                            (span / g.lastSpan).coerceIn(0.6f, 1.6f)
+                                        } else {
+                                            1f
+                                        }
+                                        val panDelta = centroid - g.lastCentroid
+                                        val curT = currentTransform()
+                                        val updated = LongScrollGestureMath.applyPinchZoomPan(
+                                            current = curT,
+                                            canvasW = canvasSize.width,
+                                            canvasH = canvasSize.height,
+                                            imgW = imgW,
+                                            imgH = imgH,
+                                            centroidX = centroid.x,
+                                            centroidY = centroid.y,
+                                            zoomFactor = zoomFactor,
+                                            panDeltaX = panDelta.x,
+                                            panDeltaY = panDelta.y
+                                        )
+                                        zoom = updated.zoom
+                                        panX = updated.panX
+                                        scrollY = updated.scrollY
+                                        g.lastCentroid = centroid
+                                        g.lastSpan = span
+                                        if (curT.maxScrollY > 1f) markScrollActivity()
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                    continue
+                                }
+
+                                // Once entered pinch-zoom, wait until all fingers lift so releasing 1 finger never draws
+                                if (gesture is ActiveGesture.PinchZoomPan) {
+                                    event.changes.forEach { it.consume() }
+                                    if (pressedChanges.isEmpty()) {
+                                        completedNormally = true
+                                        break
+                                    }
+                                    continue
+                                }
+
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                 val curScreenPt = change.position
-                                val curImagePt = curTransform.screenToImage(curScreenPt, imgW, imgH)
+                                val curTransform = currentTransform()
+                                val curImagePt = curTransform.screenToImageOffset(curScreenPt, imgW, imgH)
+                                velocityTracker.addPosition(change.uptimeMillis, curScreenPt)
 
                                 if (!change.pressed) {
-                                    when (val g = activeGesture) {
+                                    when (val g = gesture) {
                                         is ActiveGesture.Resize -> {
                                             if (g.resizing) {
                                                 latestOnCommitBoundsChange()
@@ -480,11 +773,43 @@ fun EditorCanvas(
                                                 latestOnToggleItem(g.itemId)
                                             }
                                         }
-                                        is ActiveGesture.PressItem -> {
+                                        is ActiveGesture.PressSelectedItem -> {
                                             if (g.dragging) {
                                                 latestOnCommitBoundsChange()
                                             } else {
                                                 latestOnToggleItem(g.itemId)
+                                            }
+                                        }
+                                        is ActiveGesture.PressUnselectedItem -> {
+                                            when (g.mode) {
+                                                UnselectedMode.MOVE_BOX -> latestOnCommitBoundsChange()
+                                                UnselectedMode.SCROLL -> launchVerticalFling(velocityTracker.calculateVelocity().y)
+                                                UnselectedMode.PENDING -> {
+                                                    val moved = hypot(
+                                                        curScreenPt.x - g.startScreenPt.x,
+                                                        curScreenPt.y - g.startScreenPt.y
+                                                    )
+                                                    if (moved < coneSampleSlopPx) {
+                                                        latestOnToggleItem(g.itemId)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        is ActiveGesture.PendingEmptySpace -> {
+                                            when (g.mode) {
+                                                EmptyMode.SCROLL -> launchVerticalFling(velocityTracker.calculateVelocity().y)
+                                                EmptyMode.DRAW -> {
+                                                    draftRectImage = null
+                                                    val rect = computeManualStrokeRect(
+                                                        start = g.startImagePt,
+                                                        end = curImagePt,
+                                                        imgW = imgW,
+                                                        imgH = imgH,
+                                                        minY = minImageY
+                                                    )
+                                                    latestOnAddManualItem(rect)
+                                                }
+                                                EmptyMode.PENDING -> latestOnSelectItem(null)
                                             }
                                         }
                                         is ActiveGesture.DrawManual -> {
@@ -506,13 +831,14 @@ fun EditorCanvas(
                                                 latestOnSelectItem(null)
                                             }
                                         }
+                                        is ActiveGesture.PinchZoomPan -> Unit
                                     }
                                     completedNormally = true
                                     change.consume()
                                     break
                                 }
 
-                                when (val g = activeGesture) {
+                                when (val g = gesture) {
                                     is ActiveGesture.Resize -> {
                                         val movedScreen = hypot(
                                             curScreenPt.x - g.startScreenPt.x,
@@ -522,72 +848,138 @@ fun EditorCanvas(
                                             g.resizing = true
                                         }
                                         if (g.resizing) {
-                                            val dx = curImagePt.x - g.startImagePt.x
-                                            val dy = curImagePt.y - g.startImagePt.y
-                                            val o = g.origBounds
-                                            val safeMinW = min(minBoxW, o.width().coerceAtLeast(1f))
-                                            val safeMinH = min(minBoxH, o.height().coerceAtLeast(1f))
-                                            val safeMinY = min(minImageY, o.top.coerceAtLeast(0f))
-                                            var l = o.left
-                                            var t = o.top
-                                            var r = o.right
-                                            var b = o.bottom
-
-                                            when (g.handle) {
-                                                CornerHandle.NW -> {
-                                                    val maxL = (o.right - safeMinW).coerceAtLeast(0f)
-                                                    val maxT = (o.bottom - safeMinH).coerceAtLeast(0f)
-                                                    val minT = safeMinY.coerceAtMost(maxT)
-                                                    l = (o.left + dx).coerceIn(0f, maxL)
-                                                    t = (o.top + dy).coerceIn(minT, maxT)
-                                                }
-                                                CornerHandle.NE -> {
-                                                    val maxR = max(imgW.toFloat(), o.right)
-                                                    val minR = (o.left + safeMinW).coerceAtMost(maxR)
-                                                    val maxT = (o.bottom - safeMinH).coerceAtLeast(0f)
-                                                    val minT = safeMinY.coerceAtMost(maxT)
-                                                    r = (o.right + dx).coerceIn(minR, maxR)
-                                                    t = (o.top + dy).coerceIn(minT, maxT)
-                                                }
-                                                CornerHandle.SW -> {
-                                                    val maxL = (o.right - safeMinW).coerceAtLeast(0f)
-                                                    val maxB = max(imgH.toFloat(), o.bottom)
-                                                    val minB = (o.top + safeMinH).coerceAtMost(maxB)
-                                                    l = (o.left + dx).coerceIn(0f, maxL)
-                                                    b = (o.bottom + dy).coerceIn(minB, maxB)
-                                                }
-                                                CornerHandle.SE -> {
-                                                    val maxR = max(imgW.toFloat(), o.right)
-                                                    val minR = (o.left + safeMinW).coerceAtMost(maxR)
-                                                    val maxB = max(imgH.toFloat(), o.bottom)
-                                                    val minB = (o.top + safeMinH).coerceAtMost(maxB)
-                                                    r = (o.right + dx).coerceIn(minR, maxR)
-                                                    b = (o.bottom + dy).coerceIn(minB, maxB)
-                                                }
-                                            }
-                                            latestOnPreviewBoundsChange(g.itemId, RectF(l, t, r, b))
+                                            val resized = applyHandleResize(
+                                                handle = g.handle,
+                                                orig = g.origBounds,
+                                                dx = curImagePt.x - g.startImagePt.x,
+                                                dy = curImagePt.y - g.startImagePt.y,
+                                                imgW = imgW,
+                                                imgH = imgH,
+                                                minBoxW = minBoxW,
+                                                minBoxH = minBoxH,
+                                                minImageY = minImageY
+                                            )
+                                            latestOnPreviewBoundsChange(g.itemId, resized)
                                         }
                                     }
-                                    is ActiveGesture.PressItem -> {
-                                        if (g.wasEnabled) {
-                                            val movedScreen = hypot(
-                                                curScreenPt.x - g.startScreenPt.x,
-                                                curScreenPt.y - g.startScreenPt.y
+                                    is ActiveGesture.PressSelectedItem -> {
+                                        val movedScreen = hypot(
+                                            curScreenPt.x - g.startScreenPt.x,
+                                            curScreenPt.y - g.startScreenPt.y
+                                        )
+                                        if (!g.dragging && movedScreen >= tapSlopPx) {
+                                            g.dragging = true
+                                        }
+                                        if (g.dragging) {
+                                            val moved = applyBoxMove(
+                                                orig = g.origBounds,
+                                                dx = curImagePt.x - g.startImagePt.x,
+                                                dy = curImagePt.y - g.startImagePt.y,
+                                                imgW = imgW,
+                                                imgH = imgH,
+                                                minImageY = minImageY
                                             )
-                                            if (!g.dragging && movedScreen >= tapSlopPx) {
-                                                g.dragging = true
+                                            latestOnPreviewBoundsChange(g.itemId, moved)
+                                        }
+                                    }
+                                    is ActiveGesture.PressUnselectedItem -> {
+                                        if (g.mode == UnselectedMode.PENDING) {
+                                            val dxTotal = curScreenPt.x - g.startScreenPt.x
+                                            val dyTotal = curScreenPt.y - g.startScreenPt.y
+                                            val dist = hypot(dxTotal, dyTotal)
+                                            val threshold = if (canScrollV) coneSampleSlopPx else tapSlopPx
+                                            if (dist >= threshold) {
+                                                if (canScrollV && LongScrollGestureMath.isWithinVerticalScrollCone(dxTotal, dyTotal)) {
+                                                    g.mode = UnselectedMode.SCROLL
+                                                    val nextScroll = (scrollY - dyTotal).coerceIn(0f, curTransform.maxScrollY)
+                                                    scrollY = nextScroll
+                                                    g.lastScreenPt = curScreenPt
+                                                    markScrollActivity()
+                                                } else if (g.wasEnabled) {
+                                                    g.mode = UnselectedMode.MOVE_BOX
+                                                    val moved = applyBoxMove(
+                                                        orig = g.origBounds,
+                                                        dx = curImagePt.x - g.startImagePt.x,
+                                                        dy = curImagePt.y - g.startImagePt.y,
+                                                        imgW = imgW,
+                                                        imgH = imgH,
+                                                        minImageY = minImageY
+                                                    )
+                                                    latestOnPreviewBoundsChange(g.itemId, moved)
+                                                } else if (canScrollV) {
+                                                    // Disabled box outside cone: ignore move
+                                                    g.lastScreenPt = curScreenPt
+                                                }
                                             }
-                                            if (g.dragging) {
-                                                val dx = curImagePt.x - g.startImagePt.x
-                                                val dy = curImagePt.y - g.startImagePt.y
-                                                val w = g.origBounds.width().coerceAtLeast(1f)
-                                                val h = g.origBounds.height().coerceAtLeast(1f)
-                                                val maxL = (imgW - w).coerceAtLeast(0f)
-                                                val safeMinY = min(minImageY, (imgH - h).coerceAtLeast(0f))
-                                                val maxT = (imgH - h).coerceAtLeast(safeMinY)
-                                                val nl = (g.origBounds.left + dx).coerceIn(0f, maxL)
-                                                val nt = (g.origBounds.top + dy).coerceIn(safeMinY, maxT)
-                                                latestOnPreviewBoundsChange(g.itemId, RectF(nl, nt, nl + w, nt + h))
+                                        } else if (g.mode == UnselectedMode.SCROLL) {
+                                            val deltaY = curScreenPt.y - g.lastScreenPt.y
+                                            scrollY = (scrollY - deltaY).coerceIn(0f, curTransform.maxScrollY)
+                                            if (curTransform.canPanHorizontally) {
+                                                val deltaX = curScreenPt.x - g.lastScreenPt.x
+                                                panX = (panX - deltaX).coerceIn(0f, curTransform.maxPanX)
+                                            }
+                                            g.lastScreenPt = curScreenPt
+                                            markScrollActivity()
+                                        } else if (g.mode == UnselectedMode.MOVE_BOX) {
+                                            val moved = applyBoxMove(
+                                                orig = g.origBounds,
+                                                dx = curImagePt.x - g.startImagePt.x,
+                                                dy = curImagePt.y - g.startImagePt.y,
+                                                imgW = imgW,
+                                                imgH = imgH,
+                                                minImageY = minImageY
+                                            )
+                                            latestOnPreviewBoundsChange(g.itemId, moved)
+                                        }
+                                    }
+                                    is ActiveGesture.PendingEmptySpace -> {
+                                        when (g.mode) {
+                                            EmptyMode.PENDING -> {
+                                                val dxTotal = curScreenPt.x - g.startScreenPt.x
+                                                val dyTotal = curScreenPt.y - g.startScreenPt.y
+                                                if (hypot(dxTotal, dyTotal) >= coneSampleSlopPx) {
+                                                    if (LongScrollGestureMath.isWithinVerticalScrollCone(dxTotal, dyTotal)) {
+                                                        g.mode = EmptyMode.SCROLL
+                                                        scrollY = (scrollY - dyTotal).coerceIn(0f, curTransform.maxScrollY)
+                                                        g.lastScreenPt = curScreenPt
+                                                        markScrollActivity()
+                                                    } else if (g.canDrawAtStart) {
+                                                        g.mode = EmptyMode.DRAW
+                                                        g.currentImagePt = curImagePt
+                                                        draftRectImage = computeManualStrokeRect(
+                                                            start = g.startImagePt,
+                                                            end = curImagePt,
+                                                            imgW = imgW,
+                                                            imgH = imgH,
+                                                            minY = minImageY
+                                                        )
+                                                    } else {
+                                                        g.mode = EmptyMode.SCROLL
+                                                        scrollY = (scrollY - dyTotal).coerceIn(0f, curTransform.maxScrollY)
+                                                        g.lastScreenPt = curScreenPt
+                                                        markScrollActivity()
+                                                    }
+                                                }
+                                            }
+                                            EmptyMode.SCROLL -> {
+                                                val deltaY = curScreenPt.y - g.lastScreenPt.y
+                                                scrollY = (scrollY - deltaY).coerceIn(0f, curTransform.maxScrollY)
+                                                if (curTransform.canPanHorizontally) {
+                                                    val deltaX = curScreenPt.x - g.lastScreenPt.x
+                                                    panX = (panX - deltaX).coerceIn(0f, curTransform.maxPanX)
+                                                }
+                                                g.lastScreenPt = curScreenPt
+                                                markScrollActivity()
+                                            }
+                                            EmptyMode.DRAW -> {
+                                                g.currentImagePt = curImagePt
+                                                draftRectImage = computeManualStrokeRect(
+                                                    start = g.startImagePt,
+                                                    end = curImagePt,
+                                                    imgW = imgW,
+                                                    imgH = imgH,
+                                                    minY = minImageY
+                                                )
                                             }
                                         }
                                     }
@@ -609,31 +1001,33 @@ fun EditorCanvas(
                                             null
                                         }
                                     }
+                                    is ActiveGesture.PinchZoomPan -> Unit
                                 }
                                 change.consume()
                             }
                         } finally {
-                            if (activeGesture is ActiveGesture.DrawManual) {
-                                draftRectImage = null
-                            }
+                            draftRectImage = null
                             if (!completedNormally) {
-                                val hadPreview = (activeGesture is ActiveGesture.Resize && activeGesture.resizing) ||
-                                    (activeGesture is ActiveGesture.PressItem && activeGesture.dragging)
-                                if (hadPreview) {
-                                    latestOnRevertBoundsPreview()
-                                }
+                                revertPendingPreviewIfAny(gesture)
                             }
                         }
                     }
                 }
         ) {
-            val drawTransform = computeFitTransform(
-                IntSize(size.width.roundToInt(), size.height.roundToInt()),
-                imgW,
-                imgH
+            val drawTransform = LongScrollGestureMath.computeViewportTransform(
+                canvasW = size.width.roundToInt(),
+                canvasH = size.height.roundToInt(),
+                imgW = imgW,
+                imgH = imgH,
+                zoom = zoom,
+                panX = panX,
+                scrollY = scrollY
             )
 
             document.items.forEach { item ->
+                val sr = drawTransform.imageRectToScreen(item.bounds)
+                if (sr.bottom < -cullPadPx || sr.top > size.height + cullPadPx) return@forEach
+
                 val anim = boxAnimMap[item.id]
                 val isPhase2 = anim?.isPhase2 ?: !item.isEnabled
                 val prog = anim?.progress?.value ?: 1f
@@ -650,9 +1044,10 @@ fun EditorCanvas(
                 }
 
                 drawRedactionChrome(
-                    item = item,
-                    transform = drawTransform,
+                    sr = sr,
+                    isEnabled = item.isEnabled,
                     isSelected = item.id == selectedId && item.isEnabled,
+                    showVerticalResizePills = drawTransform.isLongImage,
                     isPreviewSolid = isPreviewSolid,
                     isDarkTheme = isDarkTheme,
                     bracketAlpha = bracketAlpha,
@@ -678,9 +1073,121 @@ fun EditorCanvas(
                         alpha = 1f
                     )
                 }
+
+                // Subtle auto-fading vertical scrollbar thumb for long screenshots
+                if (drawTransform.maxScrollY > 1f && scrollbarAlpha.value > 0.01f) {
+                    val trackTop = 48.dp.toPx()
+                    val trackBottom = (size.height - 96.dp.toPx()).coerceAtLeast(trackTop + 40.dp.toPx())
+                    val trackH = trackBottom - trackTop
+                    val visibleFraction = (size.height / drawTransform.height).coerceIn(0.06f, 0.9f)
+                    val thumbH = (trackH * visibleFraction).coerceIn(28.dp.toPx(), trackH)
+                    val scrollFraction = (drawTransform.scrollY / drawTransform.maxScrollY).coerceIn(0f, 1f)
+                    val thumbTop = trackTop + (trackH - thumbH) * scrollFraction
+                    val thumbW = 3.5.dp.toPx()
+                    val thumbLeft = size.width - thumbW - 4.dp.toPx()
+                    val thumbColor = if (isDarkTheme) {
+                        Color.White.copy(alpha = 0.42f * scrollbarAlpha.value)
+                    } else {
+                        Color(0xFF0F172A).copy(alpha = 0.34f * scrollbarAlpha.value)
+                    }
+                    drawRoundRect(
+                        color = thumbColor,
+                        topLeft = Offset(thumbLeft, thumbTop),
+                        size = Size(thumbW, thumbH),
+                        cornerRadius = CornerRadius(thumbW, thumbW)
+                    )
+                }
             }
         }
     }
+}
+
+private fun computeCentroidAndSpan(changes: List<PointerInputChange>): Pair<Offset, Float> {
+    var cx = 0f
+    var cy = 0f
+    for (c in changes) {
+        cx += c.position.x
+        cy += c.position.y
+    }
+    val inv = 1f / changes.size.coerceAtLeast(1)
+    val centroid = Offset(cx * inv, cy * inv)
+    var spanSum = 0f
+    for (c in changes) {
+        spanSum += hypot(c.position.x - centroid.x, c.position.y - centroid.y)
+    }
+    return centroid to (spanSum * inv * 2f)
+}
+
+private fun applyHandleResize(
+    handle: ResizeHandle,
+    orig: RectF,
+    dx: Float,
+    dy: Float,
+    imgW: Int,
+    imgH: Int,
+    minBoxW: Float,
+    minBoxH: Float,
+    minImageY: Float
+): RectF {
+    val safeMinW = min(minBoxW, orig.width().coerceAtLeast(1f))
+    val safeMinH = min(minBoxH, orig.height().coerceAtLeast(1f))
+    val safeMinY = min(minImageY, orig.top.coerceAtLeast(0f))
+    var l = orig.left
+    var t = orig.top
+    var r = orig.right
+    var b = orig.bottom
+
+    val maxL = (orig.right - safeMinW).coerceAtLeast(0f)
+    val maxR = max(imgW.toFloat(), orig.right)
+    val minR = (orig.left + safeMinW).coerceAtMost(maxR)
+    val maxT = (orig.bottom - safeMinH).coerceAtLeast(0f)
+    val minT = safeMinY.coerceAtMost(maxT)
+    val maxB = max(imgH.toFloat(), orig.bottom)
+    val minB = (orig.top + safeMinH).coerceAtMost(maxB)
+
+    when (handle) {
+        ResizeHandle.NW -> {
+            l = (orig.left + dx).coerceIn(0f, maxL)
+            t = (orig.top + dy).coerceIn(minT, maxT)
+        }
+        ResizeHandle.NE -> {
+            r = (orig.right + dx).coerceIn(minR, maxR)
+            t = (orig.top + dy).coerceIn(minT, maxT)
+        }
+        ResizeHandle.SW -> {
+            l = (orig.left + dx).coerceIn(0f, maxL)
+            b = (orig.bottom + dy).coerceIn(minB, maxB)
+        }
+        ResizeHandle.SE -> {
+            r = (orig.right + dx).coerceIn(minR, maxR)
+            b = (orig.bottom + dy).coerceIn(minB, maxB)
+        }
+        ResizeHandle.N -> {
+            t = (orig.top + dy).coerceIn(minT, maxT)
+        }
+        ResizeHandle.S -> {
+            b = (orig.bottom + dy).coerceIn(minB, maxB)
+        }
+    }
+    return RectF(l, t, r, b)
+}
+
+private fun applyBoxMove(
+    orig: RectF,
+    dx: Float,
+    dy: Float,
+    imgW: Int,
+    imgH: Int,
+    minImageY: Float
+): RectF {
+    val w = orig.width().coerceAtLeast(1f)
+    val h = orig.height().coerceAtLeast(1f)
+    val maxL = (imgW - w).coerceAtLeast(0f)
+    val safeMinY = min(minImageY, (imgH - h).coerceAtLeast(0f))
+    val maxT = (imgH - h).coerceAtLeast(safeMinY)
+    val nl = (orig.left + dx).coerceIn(0f, maxL)
+    val nt = (orig.top + dy).coerceIn(safeMinY, maxT)
+    return RectF(nl, nt, nl + w, nt + h)
 }
 
 private fun computeManualStrokeRect(
@@ -717,18 +1224,17 @@ private fun computeManualStrokeRect(
 }
 
 private fun DrawScope.drawRedactionChrome(
-    item: RedactionItem,
-    transform: ViewportTransform,
+    sr: RectF,
+    isEnabled: Boolean,
     isSelected: Boolean,
+    showVerticalResizePills: Boolean,
     isPreviewSolid: Boolean,
     isDarkTheme: Boolean,
     bracketAlpha: Float,
     cancelledAlpha: Float
 ) {
-    val sr = transform.imageRectToScreen(item.bounds)
-
     if (isPreviewSolid) {
-        if (!item.isEnabled) return
+        if (!isEnabled) return
         drawRect(
             color = Color.Black,
             topLeft = Offset(sr.left, sr.top),
@@ -773,13 +1279,45 @@ private fun DrawScope.drawRedactionChrome(
             isDarkTheme = isDarkTheme,
             alpha = bracketAlpha
         )
+        if (isSelected && showVerticalResizePills && sr.width() >= 44.dp.toPx()) {
+            drawVerticalResizeEdgePills(
+                sr = sr,
+                isDarkTheme = isDarkTheme,
+                alpha = bracketAlpha
+            )
+        }
     }
+}
+
+private fun DrawScope.drawVerticalResizeEdgePills(
+    sr: RectF,
+    isDarkTheme: Boolean,
+    alpha: Float
+) {
+    val pillW = min(20.dp.toPx(), sr.width() * 0.28f)
+    val pillH = 2.6.dp.toPx()
+    val pillColor = if (isDarkTheme) {
+        Color(0xFF60A5FA).copy(alpha = 0.85f * alpha)
+    } else {
+        Color(0xFF2563EB).copy(alpha = 0.78f * alpha)
+    }
+    val cx = sr.centerX()
+    drawRoundRect(
+        color = pillColor,
+        topLeft = Offset(cx - pillW * 0.5f, sr.top - pillH * 0.5f),
+        size = Size(pillW, pillH),
+        cornerRadius = CornerRadius(pillH, pillH)
+    )
+    drawRoundRect(
+        color = pillColor,
+        topLeft = Offset(cx - pillW * 0.5f, sr.bottom - pillH * 0.5f),
+        size = Size(pillW, pillH),
+        cornerRadius = CornerRadius(pillH, pillH)
+    )
 }
 
 /**
  * Delicate dual-layer frosted-glass rim flush with the redaction box and its rounded corners.
- * Replaces corner brackets with a subtle inner specular highlight + hair-thin contrast rim
- * tuned separately for Light and Dark themes so dense blocks stay clean and legible.
  */
 private fun DrawScope.drawDelicateGlassBorder(
     sr: RectF,
@@ -793,7 +1331,6 @@ private fun DrawScope.drawDelicateGlassBorder(
 
     val cornerR = (min(w, h) * 0.24f).coerceIn(4.dp.toPx(), 14.dp.toPx())
 
-    // 1. Inner 1dp specular highlight stroke (strictly inside sr, hugging the mist edge)
     val innerStrokeW = 1.0.dp.toPx()
     val innerInset = innerStrokeW * 0.5f
     val innerW = (w - innerStrokeW).coerceAtLeast(0f)
@@ -801,11 +1338,9 @@ private fun DrawScope.drawDelicateGlassBorder(
     val innerCornerR = (cornerR - innerInset).coerceAtLeast(0f)
 
     val innerColor = if (isDarkTheme) {
-        // Dark mode: gentle frosted rim so it frames the dark mist without harsh glare
         val baseAlpha = if (isSelected) 0.40f else 0.24f
         Color.White.copy(alpha = baseAlpha * alpha)
     } else {
-        // Light mode: 1dp #B3FFFFFF (70% pure white) inner bevel lifting edge depth
         val baseAlpha = if (isSelected) 0.82f else 0.70f
         Color.White.copy(alpha = baseAlpha * alpha)
     }
@@ -818,7 +1353,6 @@ private fun DrawScope.drawDelicateGlassBorder(
         style = Stroke(width = innerStrokeW)
     )
 
-    // 2. Hair-thin outer contrast rim so the glass edge stays subtly defined on any background
     val outerStrokeW = (if (isSelected) 1.0.dp else 0.6.dp).toPx()
     val outerOutset = outerStrokeW * 0.5f
     val outerCornerR = cornerR + outerOutset

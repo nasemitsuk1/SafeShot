@@ -18,6 +18,7 @@ import android.opengl.GLES30
 import android.util.Log
 import com.safeshot.app.animation.RedactionExportStyle
 import com.safeshot.app.animation.RedactionMistSnapshotState
+import com.safeshot.app.model.CaptureTile
 import com.safeshot.app.model.EditorDocument
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -59,20 +60,66 @@ object RedactionPreviewRenderer {
         isDarkTheme: Boolean = false,
         snapshotTimeSec: Float = RedactionMistSnapshotState.lastTimeSec
     ): Bitmap {
-        val cropTop = if (document.cropStatusBar && statusBarHeightPx in 1 until (original.height / 3)) {
+        return renderFlattenedBitmap(
+            tiles = listOf(CaptureTile(bitmap = original, topPx = 0)),
+            document = document,
+            statusBarHeightPx = statusBarHeightPx,
+            exportStyle = exportStyle,
+            isDarkTheme = isDarkTheme,
+            snapshotTimeSec = snapshotTimeSec
+        )
+    }
+
+    fun assembleUnredactedBitmap(
+        tiles: List<CaptureTile>,
+        cropTop: Int = 0
+    ): Bitmap {
+        require(tiles.isNotEmpty()) { "Cannot assemble empty tile list" }
+        val outW = tiles.first().width.coerceAtLeast(1)
+        val totalH = tiles.maxOf { it.bottomPx }.coerceAtLeast(1)
+        val safeCropTop = cropTop.coerceIn(0, (totalH - 1).coerceAtLeast(0))
+        val outH = (totalH - safeCropTop).coerceAtLeast(1)
+
+        val output = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        for (tile in tiles) {
+            if (tile.bitmap.isRecycled) continue
+            val tileTop = tile.topPx
+            val tileBottom = tile.bottomPx
+            if (tileBottom <= safeCropTop || tileTop >= totalH) continue
+            val srcTop = (safeCropTop - tileTop).coerceAtLeast(0)
+            val srcBottom = (totalH - tileTop).coerceAtMost(tile.height)
+            if (srcBottom <= srcTop) continue
+            val dstTop = (tileTop + srcTop - safeCropTop).coerceAtLeast(0)
+            val dstBottom = dstTop + (srcBottom - srcTop)
+            val srcRect = Rect(0, srcTop, min(tile.width, outW), srcBottom)
+            val dstRect = Rect(0, dstTop, min(tile.width, outW), dstBottom)
+            canvas.drawBitmap(tile.bitmap, srcRect, dstRect, null)
+        }
+        return output
+    }
+
+    fun renderFlattenedBitmap(
+        tiles: List<CaptureTile>,
+        document: EditorDocument,
+        statusBarHeightPx: Int,
+        exportStyle: RedactionExportStyle = RedactionExportStyle.MATCH_LUMAVEIL,
+        isDarkTheme: Boolean = false,
+        snapshotTimeSec: Float = RedactionMistSnapshotState.lastTimeSec
+    ): Bitmap {
+        require(tiles.isNotEmpty()) { "Cannot render empty tile list" }
+        val totalW = tiles.first().width.coerceAtLeast(1)
+        val totalH = tiles.maxOf { it.bottomPx }.coerceAtLeast(1)
+        val cropTop = if (document.cropStatusBar && statusBarHeightPx in 1 until (totalH / 3)) {
             statusBarHeightPx
         } else {
             0
         }
-        val outW = original.width
-        val outH = (original.height - cropTop).coerceAtLeast(1)
+        val outW = totalW
+        val outH = (totalH - cropTop).coerceAtLeast(1)
 
-        val output = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val output = assembleUnredactedBitmap(tiles = tiles, cropTop = cropTop)
         val canvas = Canvas(output)
-
-        val srcRect = Rect(0, cropTop, outW, original.height)
-        val dstRect = Rect(0, 0, outW, outH)
-        canvas.drawBitmap(original, srcRect, dstRect, null)
 
         val blackPaint = Paint().apply {
             color = Color.BLACK
@@ -83,8 +130,8 @@ object RedactionPreviewRenderer {
         val approxDensity = (outW / 360f).coerceIn(1.5f, 4.5f)
         val snapScale = RedactionMistSnapshotState.lastScreenScale
         val shaderScale = if (
-            RedactionMistSnapshotState.lastBitmapWidth == original.width &&
-            RedactionMistSnapshotState.lastBitmapHeight == original.height &&
+            RedactionMistSnapshotState.lastBitmapWidth == totalW &&
+            RedactionMistSnapshotState.lastBitmapHeight == totalH &&
             snapScale > 0.05f
         ) {
             (1f / snapScale).coerceIn(0.5f, 4.0f)
