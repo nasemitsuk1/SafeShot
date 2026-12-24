@@ -91,10 +91,12 @@ import com.safeshot.app.model.CaptureSource
 import com.safeshot.app.model.EditorDocument
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.random.Random
 
@@ -110,6 +112,7 @@ class EditorActivity : ComponentActivity() {
 
         super.onCreate(savedInstanceState)
         PrivacyDetectorRegistry.configure(applicationContext)
+        PrivacyDetectorRegistry.ensureInitialized(applicationContext)
         CaptureSessionStore.restoreIfEmpty(applicationContext)
         requestHighRefreshRate()
         enableEdgeToEdge()
@@ -126,13 +129,15 @@ class EditorActivity : ComponentActivity() {
                         onClose = { finish() }
                     )
                 } else {
-                    EditorScreen(
-                        capture = capture,
-                        onClose = { finish() },
-                        onLaunchShare = { redactedUri ->
-                            startActivity(MediaStoreSafeExporter.buildShareIntent(redactedUri))
-                        }
-                    )
+                    key(capture.capturedAtMillis) {
+                        EditorScreen(
+                            capture = capture,
+                            onClose = { finish() },
+                            onLaunchShare = { redactedUri ->
+                                startActivity(MediaStoreSafeExporter.buildShareIntent(redactedUri))
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -217,11 +222,12 @@ private fun EditorScreen(
 
     var replayGeneration by remember(capture.capturedAtMillis) { mutableIntStateOf(0) }
 
-    // Resolved ONCE per capture/replay so all 4 layers (transition veil, mist boxes, L-brackets,
+    // Resolved ONCE per capture/replay so all 4 layers (transition veil, mist boxes, glass rims,
     // bottom capsule) + exported PNG stay 100% synchronized even in Alternate / Random modes.
-    val sessionIsDark = remember(capture.capturedAtMillis, replayGeneration, animThemeMode, systemDark) {
+    val systemDarkKey = if (animThemeMode == LumaVeilThemeMode.SYSTEM) systemDark else false
+    val sessionIsDark = remember(capture.capturedAtMillis, replayGeneration, animThemeMode, systemDarkKey) {
         when (animThemeMode) {
-            LumaVeilThemeMode.SYSTEM -> systemDark
+            LumaVeilThemeMode.SYSTEM -> systemDarkKey
             LumaVeilThemeMode.DARK -> true
             LumaVeilThemeMode.LIGHT -> false
             LumaVeilThemeMode.ALTERNATE -> CaptureSettingsStore.consumeNextAlternatingDark(context)
@@ -231,44 +237,65 @@ private fun EditorScreen(
 
     var isPlayingVeil by remember(capture.capturedAtMillis) { mutableStateOf(animEnabled) }
     var isScanning by remember(capture.capturedAtMillis) { mutableStateOf(capture.initialDocument == null) }
+    // Unpause RedactionMistOverlay right when Phase 2 starts (via onPhase2Start) so Phase 1 has
+    // dedicated GPU bandwidth and live GL mist is already flowing as Phase 2's cutout opens.
+    var mistFlowActive by remember(capture.capturedAtMillis) { mutableStateOf(!animEnabled) }
     var targetPreviewBitmap by remember(capture.capturedAtMillis) { mutableStateOf<Bitmap?>(null) }
+    var detectionCompleted by remember(capture.capturedAtMillis) {
+        mutableStateOf(capture.initialDocument != null)
+    }
     val capsuleEntrance = remember(capture.capturedAtMillis) {
         Animatable(if (animEnabled) 0f else 1f)
     }
 
-    // Concurrent privacy detection + transition target bitmap preparation during Phase 1 wave
-    LaunchedEffect(capture.capturedAtMillis, replayGeneration, sessionIsDark) {
-        val densityScalar = density.density
-        if (replayGeneration == 0 && capture.initialDocument == null) {
+    // Run offline privacy detection ONCE per capture without ever wiping manual edits or re-running on theme changes.
+    LaunchedEffect(capture.capturedAtMillis) {
+        if (capture.initialDocument == null) {
             isScanning = true
-        }
-        try {
-            val preparedBitmap = withContext(Dispatchers.Default) {
-                var activeDoc = if (replayGeneration == 0) initialBaseDocument else controller.uiState.value.document
-                if (replayGeneration == 0 && capture.initialDocument == null) {
-                    val detected = runCatching {
+            try {
+                val detected = withContext(Dispatchers.Default) {
+                    runCatching {
                         withTimeoutOrNull(3000L) {
                             PrivacyDetectorRegistry.activeDetector?.detect(bitmap)
                         }
                     }.getOrNull()
-                    if (!detected.isNullOrEmpty()) {
-                        activeDoc = activeDoc.copy(items = detected)
-                        withContext(Dispatchers.Main) {
-                            controller.replaceBaseDocument(activeDoc)
-                        }
-                    }
                 }
-                EditorTransitionBitmapBuilder.buildTargetBitmap(
-                    original = bitmap,
-                    document = activeDoc,
-                    statusBarHeightPx = capture.statusBarHeightPx,
-                    density = densityScalar,
-                    isDarkTheme = sessionIsDark
-                )
+                if (!detected.isNullOrEmpty()) {
+                    controller.applyInitialDetection(detected)
+                }
+            } finally {
+                detectionCompleted = true
+                isScanning = false
             }
+        }
+    }
+
+    // Prepare pixel-matched transition target bitmap only while LumaVeil transition is active.
+    LaunchedEffect(capture.capturedAtMillis, replayGeneration, sessionIsDark, detectionCompleted, isPlayingVeil) {
+        if (!isPlayingVeil || !detectionCompleted) return@LaunchedEffect
+        val densityScalar = density.density
+        val dm = context.resources.displayMetrics
+        val viewportScale = if (bitmap.width > 0 && bitmap.height > 0 && dm.widthPixels > 0 && dm.heightPixels > 0) {
+            min(
+                dm.widthPixels.toFloat() / bitmap.width.toFloat(),
+                dm.heightPixels.toFloat() / bitmap.height.toFloat()
+            )
+        } else {
+            1f
+        }
+        val docSnapshot = controller.uiState.value.document
+        val preparedBitmap = withContext(Dispatchers.Default) {
+            EditorTransitionBitmapBuilder.buildTargetBitmap(
+                original = bitmap,
+                document = docSnapshot,
+                statusBarHeightPx = capture.statusBarHeightPx,
+                density = densityScalar,
+                isDarkTheme = sessionIsDark,
+                viewportScale = viewportScale
+            )
+        }
+        if (isPlayingVeil) {
             targetPreviewBitmap = preparedBitmap
-        } finally {
-            isScanning = false
         }
     }
 
@@ -339,6 +366,30 @@ private fun EditorScreen(
         }
     }
 
+    // Hard watchdog strictly above LumaVeilOverlay's watchdog (+2100ms): guarantees isPlayingVeil
+    // can never stay stuck true while never aborting a legitimate slow-detection Phase 2 reveal.
+    LaunchedEffect(capture.capturedAtMillis, replayGeneration, isPlayingVeil) {
+        if (isPlayingVeil) {
+            delay(animDurationMs.coerceIn(450L, 3000L) + 2500L)
+            if (isPlayingVeil) {
+                mistFlowActive = true
+                isPlayingVeil = false
+                targetPreviewBitmap = null
+                if (capsuleEntrance.value < 0.99f) {
+                    triggerCapsuleSpringEntrance()
+                }
+            }
+        }
+    }
+
+    // Self-healing toolbar guard: once the veil is inactive and layout insets are ready,
+    // ensure the floating capsule always springs into view even if a cue callback was dropped.
+    LaunchedEffect(capture.capturedAtMillis, replayGeneration, isPlayingVeil, initializedOffset) {
+        if (!isPlayingVeil && initializedOffset && capsuleEntrance.value < 0.99f) {
+            triggerCapsuleSpringEntrance()
+        }
+    }
+
     fun triggerSandboxReplay() {
         dockedToBottom = true
         scope.launch {
@@ -346,6 +397,7 @@ private fun EditorScreen(
             capsuleEntrance.snapTo(0f)
             targetPreviewBitmap = null
             replayGeneration += 1
+            mistFlowActive = false
             isPlayingVeil = true
         }
     }
@@ -464,25 +516,34 @@ private fun EditorScreen(
             statusBarHeightPx = capture.statusBarHeightPx,
             isPreviewSolid = false,
             isDarkTheme = sessionIsDark,
-            isVeilPlaying = isPlayingVeil,
+            isVeilPlaying = isPlayingVeil && !mistFlowActive,
             onSelectItem = { controller.selectItem(it) },
             onToggleItem = { controller.toggleItemEnabled(it) },
             onAddManualItem = { controller.addManualItem(it) },
             onPreviewBoundsChange = { id, rect -> controller.updateItemBoundsPreview(id, rect) },
-            onCommitBoundsChange = { controller.commitBoundsChange() }
+            onCommitBoundsChange = { controller.commitBoundsChange() },
+            onRevertBoundsPreview = { controller.revertBoundsPreview() }
         )
 
         // Gemini LumaVeil OpenGL ES 3.0 transition overlay (Phase 1 wave -> Phase 2 Apparition reveal)
         if (isPlayingVeil) {
-            key(capture.capturedAtMillis, replayGeneration) {
+            key(capture.capturedAtMillis, replayGeneration, sessionIsDark, animDurationMs) {
                 LumaVeilOverlay(
                     rawBitmap = bitmap,
                     targetBitmap = targetPreviewBitmap,
                     useDarkVeil = sessionIsDark,
                     totalDurationMs = animDurationMs,
-                    onBottomBarCue = { triggerCapsuleSpringEntrance() },
+                    onPhase2Start = {
+                        mistFlowActive = true
+                    },
+                    onBottomBarCue = {
+                        mistFlowActive = true
+                        triggerCapsuleSpringEntrance()
+                    },
                     onFinished = {
+                        mistFlowActive = true
                         isPlayingVeil = false
+                        targetPreviewBitmap = null
                         if (capsuleEntrance.value < 0.99f) {
                             triggerCapsuleSpringEntrance()
                         }

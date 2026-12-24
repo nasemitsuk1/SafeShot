@@ -109,8 +109,6 @@ object SensitiveTextRuleEngine {
 
         // Ignore false positives inside the narrow top status bar strip (clock, signal, battery)
         val statusBarCutoffY = imageHeight * 0.036f
-        val padX = max(4f, imageWidth * 0.004f)
-        val padY = max(3f, imageHeight * 0.002f)
 
         val normalizedKeywords = customKeywords
             .asSequence()
@@ -143,9 +141,7 @@ object SensitiveTextRuleEngine {
                             startIdx = matchStart,
                             endIdx = matchEnd,
                             imageWidth = imageWidth,
-                            imageHeight = imageHeight,
-                            padX = padX,
-                            padY = padY
+                            imageHeight = imageHeight
                         )
                         if (rect != null) {
                             results.add(
@@ -180,9 +176,7 @@ object SensitiveTextRuleEngine {
                             startIdx = startIdx,
                             endIdx = endIdx,
                             imageWidth = imageWidth,
-                            imageHeight = imageHeight,
-                            padX = padX,
-                            padY = padY
+                            imageHeight = imageHeight
                         ) ?: continue
 
                         results.add(
@@ -203,17 +197,19 @@ object SensitiveTextRuleEngine {
     }
 
     /**
-     * Maps a character range [startIdx.endIdx] in line.text to the tightest bounding box
-     * using ML Kit's symbol/element boxes, with proportional horizontal fallback if needed.
+     * Maps a character range [startIdx..endIdx] in line.text to the raw glyph bounding box
+     * using ML Kit's symbol/element boxes (with line-height vertical normalization and
+     * proportional horizontal fallback). Padding and vertical gap separation are applied
+     * centrally after OCR deduplication.
      */
-    private fun resolveSubRangeRect(
+    internal fun resolveSubRangeRect(
         line: Text.Line,
         startIdx: Int,
         endIdx: Int,
         imageWidth: Int,
         imageHeight: Int,
-        padX: Float,
-        padY: Float
+        padX: Float = 0f,
+        padY: Float = 0f
     ): RectF? {
         val lineText = line.text
         val lineBox = line.boundingBox ?: return null
@@ -272,6 +268,14 @@ object SensitiveTextRuleEngine {
             unionRight = lineBox.left + lineBox.width() * fracEnd
             unionTop = lineBox.top.toFloat()
             unionBottom = lineBox.bottom.toFloat()
+        } else {
+            // Align vertical bounds to line.boundingBox so numeric/Latin spans match CJK line height,
+            // while guarding against skewed/abnormal line boxes.
+            val symHeight = unionBottom - unionTop
+            if (symHeight > 0f && lineBox.height().toFloat() <= symHeight * 1.45f) {
+                unionTop = min(unionTop, lineBox.top.toFloat())
+                unionBottom = max(unionBottom, lineBox.bottom.toFloat())
+            }
         }
 
         return RectF(

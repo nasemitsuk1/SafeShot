@@ -60,6 +60,7 @@ class SafeShotAccessibilityService : AccessibilityService() {
         PrivacyDetectorRegistry.configure(applicationContext)
         instance = this
         _isRunning.value = true
+        PrivacyDetectorRegistry.ensureInitialized(applicationContext)
         registerAccessibilityShortcutCallback()
     }
 

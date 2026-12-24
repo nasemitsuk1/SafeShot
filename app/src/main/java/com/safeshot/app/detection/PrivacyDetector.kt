@@ -5,7 +5,7 @@ import android.graphics.Bitmap
 import com.safeshot.app.model.RedactionItem
 
 /**
- * Layer 4 contract: offline on-device privacy detection (ML Kit Bundled OCR / Face / Barcode + regex rules).
+ * Layer 4 contract: offline on-device privacy detection (ML Kit Bundled OCR / Face / Barcode + regex rules + ONNX NER).
  */
 interface PrivacyDetector {
     suspend fun detect(bitmap: Bitmap): List<RedactionItem>
@@ -26,18 +26,27 @@ object PrivacyDetectorRegistry {
 
     /**
      * Idempotently installs an [MlKitPrivacyDetector] wired to dynamically read active keywords
-     * from [AlwaysHideKeywordStore] on every [PrivacyDetector.detect] call.
+     * from [AlwaysHideKeywordStore] on every [PrivacyDetector.detect] call and attaches context
+     * for offline ONNX NER initialization.
      */
     fun configure(context: Context) {
         val appContext = context.applicationContext
-        if (configuredAppContext != null) return
-        synchronized(configLock) {
-            if (configuredAppContext != null) return
-            configuredAppContext = appContext
-            activeDetector = MlKitPrivacyDetector {
-                val ctx = configuredAppContext ?: appContext
-                AlwaysHideKeywordStore.getActiveTerms(ctx)
+        if (configuredAppContext == null) {
+            synchronized(configLock) {
+                if (configuredAppContext == null) {
+                    configuredAppContext = appContext
+                    activeDetector = MlKitPrivacyDetector {
+                        val ctx = configuredAppContext ?: appContext
+                        AlwaysHideKeywordStore.getActiveTerms(ctx)
+                    }
+                }
             }
         }
+        ensureInitialized(appContext)
+    }
+
+    fun ensureInitialized(context: Context) {
+        val appContext = context.applicationContext
+        (activeDetector as? MlKitPrivacyDetector)?.attachContext(appContext)
     }
 }

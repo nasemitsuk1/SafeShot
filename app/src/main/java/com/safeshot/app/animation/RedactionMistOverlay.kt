@@ -19,9 +19,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -44,6 +52,15 @@ import kotlin.math.min
 object RedactionMistSnapshotState {
     @Volatile
     var lastTimeSec: Float = 0f
+
+    @Volatile
+    var lastScreenScale: Float = 1f
+
+    @Volatile
+    var lastBitmapWidth: Int = 0
+
+    @Volatile
+    var lastBitmapHeight: Int = 0
 }
 
 data class RedactionMistBox(
@@ -73,10 +90,30 @@ fun RedactionMistOverlay(
     onFirstFrameReady: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val latestOnFirstFrameReady by rememberUpdatedState(onFirstFrameReady)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isLifecycleResumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isLifecycleResumed = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isLifecycleResumed = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     val renderer = remember(bitmap) {
         RedactionMistGlRenderer(
             photoBitmap = bitmap,
-            onFirstFrameReady = onFirstFrameReady
+            onFirstFrameReady = { latestOnFirstFrameReady() }
         )
     }
 
@@ -85,7 +122,7 @@ fun RedactionMistOverlay(
             viewportRect = viewportRect,
             boxes = boxes,
             isDarkTheme = isDarkTheme,
-            paused = paused
+            paused = paused || !isLifecycleResumed
         )
     }
 
@@ -95,40 +132,42 @@ fun RedactionMistOverlay(
         }
     }
 
-    AndroidView(
-        modifier = modifier.fillMaxSize(),
-        factory = { ctx ->
-            TextureView(ctx).apply {
-                isOpaque = false
-                isClickable = false
-                isFocusable = false
-                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                    override fun onSurfaceTextureAvailable(
-                        surface: SurfaceTexture,
-                        width: Int,
-                        height: Int
-                    ) {
-                        renderer.start(surface, width, height)
-                    }
+    key(renderer) {
+        AndroidView(
+            modifier = modifier.fillMaxSize(),
+            factory = { ctx ->
+                TextureView(ctx).apply {
+                    isOpaque = false
+                    isClickable = false
+                    isFocusable = false
+                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(
+                            surface: SurfaceTexture,
+                            width: Int,
+                            height: Int
+                        ) {
+                            renderer.start(surface, width, height)
+                        }
 
-                    override fun onSurfaceTextureSizeChanged(
-                        surface: SurfaceTexture,
-                        width: Int,
-                        height: Int
-                    ) {
-                        renderer.updateSize(width, height)
-                    }
+                        override fun onSurfaceTextureSizeChanged(
+                            surface: SurfaceTexture,
+                            width: Int,
+                            height: Int
+                        ) {
+                            renderer.updateSize(width, height)
+                        }
 
-                    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                        renderer.release()
-                        return true
-                    }
+                        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                            renderer.release()
+                            return true
+                        }
 
-                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                        override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                    }
                 }
             }
-        }
-    )
+        )
+    }
 }
 
 private class RedactionMistGlRenderer(
@@ -165,7 +204,7 @@ private class RedactionMistGlRenderer(
             }
             running = true
             renderThread = Thread(::runLoop, "SafeShot-RedactionMistGL").apply {
-                priority = Thread.MAX_PRIORITY
+                priority = Thread.NORM_PRIORITY + 1
                 start()
             }
         }
@@ -359,8 +398,12 @@ private class RedactionMistGlRenderer(
                 var doClearOnly = false
                 var shouldStop = false
 
+                var isPrewarmFrame = false
                 synchronized(lock) {
-                    while (running && (latestPaused || (latestBoxes.isEmpty() && !needsClearFrame))) {
+                    while (running) {
+                        val canPrewarm = latestPaused && !firstFrameNotified && latestBoxes.isNotEmpty()
+                        val canRenderActive = !latestPaused && (latestBoxes.isNotEmpty() || needsClearFrame)
+                        if (canPrewarm || canRenderActive) break
                         try {
                             lock.wait(250L)
                         } catch (_: InterruptedException) {
@@ -376,15 +419,16 @@ private class RedactionMistGlRenderer(
                         boxes = latestBoxes
                         isDark = latestIsDark
                         paused = latestPaused
-                        doClearOnly = boxes.isEmpty() && needsClearFrame
-                        if (doClearOnly) {
+                        isPrewarmFrame = paused && !firstFrameNotified && boxes.isNotEmpty()
+                        doClearOnly = !isPrewarmFrame && boxes.isEmpty() && needsClearFrame
+                        if (doClearOnly || boxes.isNotEmpty()) {
                             needsClearFrame = false
                         }
                     }
                 }
 
                 if (shouldStop) break
-                if (paused) continue
+                if (paused && !isPrewarmFrame) continue
 
                 GLES30.glViewport(0, 0, w, h)
                 GLES30.glDisable(GLES30.GL_DEPTH_TEST)
@@ -461,7 +505,8 @@ private class RedactionMistGlRenderer(
                 )
                 if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
                 if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
-                EGL14.eglTerminate(eglDisplay)
+                // Keep shared EGL_DEFAULT_DISPLAY alive for other active GL renderers.
+                EGL14.eglReleaseThread()
             }
         }
     }
@@ -811,7 +856,7 @@ void main() {
 
     float warpTaper = smoothstep(0.0, 0.16, revP) * (1.0 - smoothstep(0.50, 0.97, revP));
     vec2 radialDir = (length(q) > 0.001) ? normalize(q) : vec2(0.0, 1.0);
-    float warpPx = 8.5 * (u_resolution.x / 390.0) * 0.65;
+    float warpPx = 8.5 * (min(u_resolution.x, u_resolution.y) / 390.0) * 0.65;
     vec2 warpedPx = fragPx + radialDir * (dispLuma * warpTaper * warpPx);
     vec2 warpedPhotoUv = screenPxToPhotoUv(warpedPx);
 

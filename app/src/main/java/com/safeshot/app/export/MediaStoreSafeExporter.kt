@@ -47,6 +47,8 @@ class MediaStoreSafeExporter(
         val originalName = "SafeShot_orig_$timestamp.png"
         val redactedName = "SafeShot_$timestamp.png"
         val hasActiveRedactions = document.items.any { it.isEnabled }
+        val hasStatusBarCrop = document.cropStatusBar &&
+            statusBarHeightPx in 1 until (original.height / 3)
 
         var redactedBitmap: Bitmap? = null
         try {
@@ -58,8 +60,8 @@ class MediaStoreSafeExporter(
                 isDarkTheme = isDarkTheme
             )
 
-            // Dual-save mode with zero active redactions: avoid writing two identical copies.
-            if (saveOriginal && !hasActiveRedactions) {
+            // Dual-save mode with neither redactions nor status-bar crop: avoid writing two identical copies.
+            if (saveOriginal && !hasActiveRedactions && !hasStatusBarCrop) {
                 val singleUri = savePngToGallery(
                     bitmap = redactedBitmap,
                     displayName = originalName,

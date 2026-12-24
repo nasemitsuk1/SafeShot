@@ -2,16 +2,24 @@ package com.safeshot.app.ui
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.positionChanged
+import kotlin.math.abs
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -30,8 +38,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -40,13 +46,24 @@ import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.DeviceFontFamilyName
 import androidx.compose.ui.text.font.Font
@@ -70,6 +87,8 @@ data class OneUiColors(
     val textSecondary: Color,
     val switchTrackOff: Color,
     val switchThumb: Color,
+    val sliderInactiveTrack: Color,
+    val sliderThumbCore: Color,
     val success: Color,
     val warning: Color,
     val ripple: Color
@@ -86,6 +105,8 @@ val LightOneUiColors = OneUiColors(
     textSecondary = Color(0xFF6F7075),
     switchTrackOff = Color(0xFF8F9095),
     switchThumb = Color(0xFFFFFFFF),
+    sliderInactiveTrack = Color(0xFFD5D5DA),
+    sliderThumbCore = Color(0xFFFFFFFF),
     success = Color(0xFF0E9F6E),
     warning = Color(0xFFD97706),
     ripple = Color(0x14000000)
@@ -102,6 +123,8 @@ val DarkOneUiColors = OneUiColors(
     textSecondary = Color(0xFF9A9BA0),
     switchTrackOff = Color(0xFF616065),
     switchThumb = Color(0xFFFFFFFF),
+    sliderInactiveTrack = Color(0xFF3A3A3E),
+    sliderThumbCore = Color(0xFF000000),
     success = Color(0xFF34D399),
     warning = Color(0xFFF59E0B),
     ripple = Color(0x1FFFFFFF)
@@ -283,9 +306,9 @@ fun OneUiSwitch(
 ) {
     val colors = LocalOneUiColors.current
     val trackWidth = 44.dp
-    val trackHeight = 24.dp
-    val thumbSize = 18.dp
-    val thumbPadding = 3.dp
+    val trackHeight = 25.dp
+    val thumbSize = 20.dp
+    val thumbPadding = 2.5.dp
 
     val trackColor by animateColorAsState(
         targetValue = if (checked) colors.accent else colors.switchTrackOff,
@@ -385,6 +408,146 @@ fun OneUiSwitchRow(
     }
 }
 
+/**
+ * Native One UI 9 split-action switch row modeled on Settings -> Display -> Eye comfort shield:
+ * - Left area: title + accent-colored active value subtitle (tapping opens the option picker).
+ * - Thin vertical hairline divider (`|`).
+ * - Right area: independent One UI switch toggling the feature on/off.
+ */
+@Composable
+fun OneUiSplitSwitchRow(
+    title: String,
+    valueSubtitle: String,
+    checked: Boolean,
+    onBodyClick: () -> Unit,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    val colors = LocalOneUiColors.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(IntrinsicSize.Min)
+            .heightIn(min = 60.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .clickable(
+                    enabled = enabled,
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = ripple(color = colors.ripple),
+                    onClick = onBodyClick
+                )
+                .padding(
+                    start = OneUiTokens.RowHorizontalPadding,
+                    end = 14.dp,
+                    top = OneUiTokens.RowVerticalPadding,
+                    bottom = OneUiTokens.RowVerticalPadding
+                )
+                .alpha(if (enabled) 1f else 0.45f),
+            verticalArrangement = Arrangement.Center
+        ) {
+            Text(
+                text = title,
+                color = colors.textPrimary,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Medium,
+                lineHeight = 22.sp
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = valueSubtitle,
+                color = if (checked) colors.accent else colors.textSecondary,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Normal,
+                lineHeight = 17.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .width(OneUiTokens.DividerThickness)
+                .height(24.dp)
+                .background(colors.divider)
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxHeight()
+                .clickable(
+                    enabled = enabled,
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = ripple(color = colors.ripple),
+                    onClick = { onCheckedChange(!checked) }
+                )
+                .padding(start = 16.dp, end = OneUiTokens.RowHorizontalPadding),
+            contentAlignment = Alignment.Center
+        ) {
+            OneUiSwitch(
+                checked = checked,
+                onCheckedChange = null,
+                enabled = enabled
+            )
+        }
+    }
+}
+
+/**
+ * Native One UI 9 single-choice row modeled on Settings -> Display -> Motion smoothness / Screen mode:
+ * displays the selected option in Samsung Blue directly beneath the title with zero chevron clutter.
+ */
+@Composable
+fun OneUiChoiceRow(
+    title: String,
+    selectedValue: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    val colors = LocalOneUiColors.current
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 58.dp)
+            .clickable(
+                enabled = enabled,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = ripple(color = colors.ripple),
+                onClick = onClick
+            )
+            .padding(
+                horizontal = OneUiTokens.RowHorizontalPadding,
+                vertical = OneUiTokens.RowVerticalPadding
+            )
+            .alpha(if (enabled) 1f else 0.42f),
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text(
+            text = title,
+            color = colors.textPrimary,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Medium,
+            lineHeight = 22.sp
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = selectedValue,
+            color = colors.accent,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Normal,
+            lineHeight = 17.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
 @Composable
 fun OneUiActionRow(
     title: String,
@@ -462,6 +625,158 @@ fun OneUiActionRow(
     }
 }
 
+/**
+ * Native One UI 9 pill-track slider modeled on Settings -> Display -> Brightness:
+ * - Continuous rounded pill track (12dp height, Samsung Blue active / muted gray inactive, no gap or end dot).
+ * - Circular ring thumb (black core in Dark mode, white core in Light mode, Samsung Blue outer stroke).
+ * - Supports both tap-to-seek and smooth horizontal dragging with tactile thumb expansion.
+ */
+@Composable
+fun OneUiSlider(
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    val colors = LocalOneUiColors.current
+    val density = LocalDensity.current
+    var trackWidthPx by remember { mutableIntStateOf(0) }
+    var isPressed by remember { mutableStateOf(false) }
+
+    val latestOnValueChange by rememberUpdatedState(onValueChange)
+    val latestOnValueChangeFinished by rememberUpdatedState(onValueChangeFinished)
+    val latestRange by rememberUpdatedState(valueRange)
+
+    val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(1e-6f)
+    val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+
+    val thumbScale by animateFloatAsState(
+        targetValue = if (isPressed && enabled) 1.12f else 1f,
+        animationSpec = tween(durationMillis = 120),
+        label = "oneUiSliderThumbScale"
+    )
+
+    val trackHeightPx = with(density) { 12.dp.toPx() }
+    val thumbOuterRadiusPx = with(density) { 10.5.dp.toPx() }
+    val thumbStrokePx = with(density) { 2.5.dp.toPx() }
+
+    fun mapTouchXToValue(x: Float): Float {
+        val usableStart = thumbOuterRadiusPx
+        val usableEnd = (trackWidthPx.toFloat() - thumbOuterRadiusPx).coerceAtLeast(usableStart + 1f)
+        val clampedFrac = ((x - usableStart) / (usableEnd - usableStart)).coerceIn(0f, 1f)
+        val range = latestRange
+        return range.start + clampedFrac * (range.endInclusive - range.start)
+    }
+
+    val activeColor = if (enabled) colors.accent else colors.switchTrackOff
+    val inactiveColor = colors.sliderInactiveTrack
+    val coreColor = colors.sliderThumbCore
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(40.dp)
+            .onSizeChanged { trackWidthPx = it.width }
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                val touchSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val startX = down.position.x
+                    val startY = down.position.y
+                    var dragging = false
+                    var cancelledForScroll = false
+
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            if (!cancelledForScroll) {
+                                if (!dragging) {
+                                    latestOnValueChange(mapTouchXToValue(change.position.x))
+                                }
+                                change.consume()
+                                isPressed = false
+                                latestOnValueChangeFinished()
+                            }
+                            break
+                        }
+                        if (change.isConsumed) {
+                            cancelledForScroll = true
+                            isPressed = false
+                            break
+                        }
+                        if (!dragging) {
+                            val dx = abs(change.position.x - startX)
+                            val dy = abs(change.position.y - startY)
+                            if (dy > touchSlop && dy > dx * 1.15f) {
+                                // Yield cleanly to parent verticalScroll
+                                cancelledForScroll = true
+                                isPressed = false
+                                break
+                            }
+                            if (dx > touchSlop * 0.6f) {
+                                dragging = true
+                                isPressed = true
+                                latestOnValueChange(mapTouchXToValue(change.position.x))
+                                change.consume()
+                            }
+                        } else if (change.positionChanged()) {
+                            latestOnValueChange(mapTouchXToValue(change.position.x))
+                            change.consume()
+                        }
+                    }
+                    isPressed = false
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cy = size.height * 0.5f
+            val trackTop = cy - trackHeightPx * 0.5f
+            val trackCorner = CornerRadius(trackHeightPx * 0.5f, trackHeightPx * 0.5f)
+
+            val usableStart = thumbOuterRadiusPx
+            val usableEnd = (size.width - thumbOuterRadiusPx).coerceAtLeast(usableStart + 1f)
+            val thumbCx = usableStart + fraction * (usableEnd - usableStart)
+
+            // 1. Full continuous rounded pill track (inactive background)
+            drawRoundRect(
+                color = inactiveColor,
+                topLeft = Offset(0f, trackTop),
+                size = Size(size.width, trackHeightPx),
+                cornerRadius = trackCorner
+            )
+
+            // 2. Continuous active pill fill up to thumb center
+            val activeWidth = (thumbCx + trackHeightPx * 0.5f).coerceIn(trackHeightPx, size.width)
+            drawRoundRect(
+                color = activeColor,
+                topLeft = Offset(0f, trackTop),
+                size = Size(activeWidth, trackHeightPx),
+                cornerRadius = trackCorner
+            )
+
+            // 3. One UI 9 circular ring thumb (dark/white core + Samsung Blue outer ring)
+            val scaledRadius = thumbOuterRadiusPx * thumbScale
+            val innerRadius = (scaledRadius - thumbStrokePx * 0.5f).coerceAtLeast(2f)
+            drawCircle(
+                color = coreColor,
+                radius = innerRadius,
+                center = Offset(thumbCx, cy)
+            )
+            drawCircle(
+                color = activeColor,
+                radius = innerRadius,
+                center = Offset(thumbCx, cy),
+                style = Stroke(width = thumbStrokePx)
+            )
+        }
+    }
+}
+
 @Composable
 fun OneUiSliderRow(
     title: String,
@@ -481,7 +796,7 @@ fun OneUiSliderRow(
                 start = OneUiTokens.RowHorizontalPadding,
                 end = OneUiTokens.RowHorizontalPadding,
                 top = OneUiTokens.RowVerticalPadding,
-                bottom = 8.dp
+                bottom = 10.dp
             )
             .alpha(if (enabled) 1f else 0.42f)
     ) {
@@ -505,21 +820,13 @@ fun OneUiSliderRow(
                 maxLines = 1
             )
         }
-        Spacer(modifier = Modifier.height(4.dp))
-        Slider(
+        Spacer(modifier = Modifier.height(6.dp))
+        OneUiSlider(
             value = value,
+            valueRange = valueRange,
             onValueChange = onValueChange,
             onValueChangeFinished = onValueChangeFinished,
-            valueRange = valueRange,
-            enabled = enabled,
-            colors = SliderDefaults.colors(
-                thumbColor = colors.accent,
-                activeTrackColor = colors.accent,
-                inactiveTrackColor = colors.divider,
-                disabledThumbColor = colors.switchTrackOff,
-                disabledActiveTrackColor = colors.switchTrackOff,
-                disabledInactiveTrackColor = colors.divider
-            )
+            enabled = enabled
         )
     }
 }

@@ -51,3 +51,7 @@ Thumbs.db
 
 # Temporarily hide README until project is ready
 README.md
+
+# Local ONNX NER export artifacts (never commit binaries)
+android_ner_assets/
+*.onnx

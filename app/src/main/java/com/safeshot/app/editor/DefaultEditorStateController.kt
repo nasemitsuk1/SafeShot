@@ -13,9 +13,10 @@ import kotlinx.coroutines.flow.asStateFlow
  * All RedactionItem coordinates are stored strictly in original image pixel space.
  */
 class DefaultEditorStateController(
-    private val initialDocument: EditorDocument
+    initialDocument: EditorDocument
 ) : EditorStateController {
 
+    private var baseDocument: EditorDocument = initialDocument.deepCopy()
     private val history = mutableListOf<EditorDocument>()
     private var historyIndex = 0
     private var manualCounter = 1
@@ -23,8 +24,8 @@ class DefaultEditorStateController(
 
     private val _uiState = MutableStateFlow(
         EditorUiState(
-            document = initialDocument.deepCopy(),
-            selectedId = initialDocument.items.firstOrNull { it.isEnabled }?.id,
+            document = baseDocument.deepCopy(),
+            selectedId = baseDocument.items.firstOrNull { it.isEnabled }?.id,
             canUndo = false,
             canRedo = false
         )
@@ -32,7 +33,8 @@ class DefaultEditorStateController(
     override val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
     init {
-        history.add(initialDocument.deepCopy())
+        history.add(baseDocument.deepCopy())
+        syncManualCounter(baseDocument)
     }
 
     override fun selectItem(id: String?) {
@@ -98,6 +100,18 @@ class DefaultEditorStateController(
         commitDocument(current.document.deepCopy(), current.selectedId)
     }
 
+    override fun revertBoundsPreview() {
+        if (!hasPendingPreviewMutation) return
+        hasPendingPreviewMutation = false
+        val snapshot = history[historyIndex].deepCopy()
+        val currentSelected = _uiState.value.selectedId
+        val validSelected = currentSelected?.takeIf { id -> snapshot.items.any { it.id == id && it.isEnabled } }
+        _uiState.value = _uiState.value.copy(
+            document = snapshot,
+            selectedId = validSelected
+        )
+    }
+
     override fun toggleCropStatusBar() {
         val current = _uiState.value
         val nextDoc = current.document.deepCopy().copy(
@@ -108,6 +122,8 @@ class DefaultEditorStateController(
 
     override fun replaceBaseDocument(doc: EditorDocument) {
         val copy = doc.deepCopy()
+        baseDocument = copy.deepCopy()
+        syncManualCounter(copy)
         history.clear()
         history.add(copy)
         historyIndex = 0
@@ -117,6 +133,40 @@ class DefaultEditorStateController(
             selectedId = copy.items.firstOrNull { it.isEnabled }?.id,
             canUndo = false,
             canRedo = false
+        )
+    }
+
+    override fun applyInitialDetection(detectedItems: List<RedactionItem>) {
+        if (detectedItems.isEmpty()) return
+        val detectedCopies = detectedItems.map { it.copy(bounds = RectF(it.bounds)) }
+        val hasUserEdits = history.size > 1 || historyIndex > 0 || hasPendingPreviewMutation
+        if (!hasUserEdits) {
+            val baseWithDetected = baseDocument.deepCopy().copy(items = detectedCopies)
+            replaceBaseDocument(baseWithDetected)
+            return
+        }
+
+        // User already edited (e.g. with transition animation disabled); preserve their work
+        // by prepending detected items without wiping undo history or manual boxes.
+        baseDocument = baseDocument.deepCopy().copy(items = detectedCopies)
+        syncManualCounter(baseDocument)
+        val current = _uiState.value
+        val existingIds = current.document.items.mapTo(HashSet()) { it.id }
+        val newAutoItems = detectedCopies.filter { it.id !in existingIds }
+        if (newAutoItems.isEmpty()) return
+
+        val mergedItems = newAutoItems + current.document.items.map { it.copy(bounds = RectF(it.bounds)) }
+        val mergedDoc = current.document.copy(items = mergedItems)
+        for (i in history.indices) {
+            val histIds = history[i].items.mapTo(HashSet()) { it.id }
+            val prefix = detectedCopies
+                .filter { it.id !in histIds }
+                .map { it.copy(bounds = RectF(it.bounds)) }
+            history[i] = history[i].copy(items = prefix + history[i].items)
+        }
+        _uiState.value = current.copy(
+            document = mergedDoc,
+            selectedId = current.selectedId ?: newAutoItems.firstOrNull { it.isEnabled }?.id
         )
     }
 
@@ -147,12 +197,12 @@ class DefaultEditorStateController(
     }
 
     override fun reset() {
-        manualCounter = 1
         hasPendingPreviewMutation = false
-        commitDocument(initialDocument.deepCopy(), initialDocument.items.firstOrNull { it.isEnabled }?.id)
+        commitDocument(baseDocument.deepCopy(), baseDocument.items.firstOrNull { it.isEnabled }?.id)
     }
 
     private fun commitDocument(doc: EditorDocument, selectedId: String?) {
+        hasPendingPreviewMutation = false
         while (history.lastIndex > historyIndex) {
             history.removeAt(history.lastIndex)
         }
@@ -164,6 +214,17 @@ class DefaultEditorStateController(
             canUndo = historyIndex > 0,
             canRedo = historyIndex < history.lastIndex
         )
+    }
+
+    private fun syncManualCounter(doc: EditorDocument) {
+        for (item in doc.items) {
+            if (item.id.startsWith("manual_")) {
+                val n = item.id.removePrefix("manual_").toIntOrNull()
+                if (n != null && n >= manualCounter) {
+                    manualCounter = n + 1
+                }
+            }
+        }
     }
 
     private fun EditorDocument.deepCopy(): EditorDocument {

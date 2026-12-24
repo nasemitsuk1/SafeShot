@@ -25,8 +25,10 @@ interface EditorStateController {
     fun addManualItem(boundsPx: RectF): RedactionItem
     fun updateItemBoundsPreview(id: String, newBoundsPx: RectF)
     fun commitBoundsChange()
+    fun revertBoundsPreview()
     fun toggleCropStatusBar()
     fun replaceBaseDocument(doc: EditorDocument)
+    fun applyInitialDetection(detectedItems: List<RedactionItem>)
     fun undo()
     fun redo()
     fun reset()
