@@ -67,4 +67,6 @@ dependencies {
 
     // Layer 4b: 100% offline ONNX Runtime for Chinese NER (CLUENER2020 INT8)
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

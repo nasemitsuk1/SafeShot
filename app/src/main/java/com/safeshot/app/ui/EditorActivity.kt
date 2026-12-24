@@ -82,6 +82,9 @@ import com.safeshot.app.animation.LumaVeilOverlay
 import com.safeshot.app.animation.LumaVeilThemeMode
 import com.safeshot.app.capture.CaptureSessionStore
 import com.safeshot.app.capture.CaptureSettingsStore
+import com.safeshot.app.capture.SafeShotAccessibilityService
+import com.safeshot.app.capture.longshot.LongCaptureStartRequest
+import com.safeshot.app.capture.longshot.LongScreenshotStitcher
 import com.safeshot.app.detection.PrivacyDetectorRegistry
 import com.safeshot.app.editor.DefaultEditorStateController
 import com.safeshot.app.editor.EditorCanvas
@@ -122,19 +125,19 @@ class EditorActivity : ComponentActivity() {
             SafeShotTheme {
                 val result by CaptureSessionStore.latestResult.collectAsState()
                 val capture = result
-                if (capture?.bitmap == null || capture.bitmap.isRecycled) {
+                if (capture == null || !capture.hasValidImage) {
                     EmptyCaptureFallback(
                         onOpenDebug = {
                             startActivity(Intent(this, CaptureDebugActivity::class.java))
                             finish()
                         },
-                        onClose = { finish() }
+                        onClose = { finishSilently() }
                     )
                 } else {
                     key(capture.capturedAtMillis) {
                         EditorScreen(
                             capture = capture,
-                            onClose = { finish() },
+                            onClose = { finishSilently() },
                             onLaunchShare = { redactedUri ->
                                 startActivity(MediaStoreSafeExporter.buildShareIntent(redactedUri))
                             }
@@ -148,6 +151,16 @@ class EditorActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         disableOpenTransition()
         super.onNewIntent(intent)
+    }
+
+    private fun finishSilently() {
+        finish()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
     }
 
     private fun disableOpenTransition() {
@@ -188,7 +201,10 @@ private fun EditorScreen(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val systemDark = isSystemInDarkTheme()
-    val bitmap = capture.bitmap ?: return
+    val tiles = capture.effectiveTiles
+    val bitmap = tiles.firstOrNull()?.bitmap ?: return
+    val isLongCapture = capture.isLongCapture
+    val serviceRunning by SafeShotAccessibilityService.isRunning.collectAsState()
 
     val exporter = remember(context) { MediaStoreSafeExporter(context.applicationContext) }
 
@@ -223,6 +239,7 @@ private fun EditorScreen(
     }
 
     var replayGeneration by remember(capture.capturedAtMillis) { mutableIntStateOf(0) }
+    var longReplayGeneration by remember(capture.capturedAtMillis) { mutableIntStateOf(0) }
 
     // Resolved ONCE per capture/replay so all 4 layers (transition veil, mist boxes, glass rims,
     // bottom capsule) + exported PNG stay 100% synchronized even in Alternate / Random modes.
@@ -237,17 +254,19 @@ private fun EditorScreen(
         }
     }
 
-    var isPlayingVeil by remember(capture.capturedAtMillis) { mutableStateOf(animEnabled) }
+    // Long captures arrive with incremental redactions already complete; skip full-screen LumaVeil
+    // and transition smoothly via EditorCanvas's 400ms scroll-to-top + capsule spring entrance.
+    var isPlayingVeil by remember(capture.capturedAtMillis) { mutableStateOf(animEnabled && !isLongCapture) }
     var isScanning by remember(capture.capturedAtMillis) { mutableStateOf(capture.initialDocument == null) }
     // Unpause RedactionMistOverlay right when Phase 2 starts (via onPhase2Start) so Phase 1 has
     // dedicated GPU bandwidth and live GL mist is already flowing as Phase 2's cutout opens.
-    var mistFlowActive by remember(capture.capturedAtMillis) { mutableStateOf(!animEnabled) }
+    var mistFlowActive by remember(capture.capturedAtMillis) { mutableStateOf(!animEnabled || isLongCapture) }
     var targetPreviewBitmap by remember(capture.capturedAtMillis) { mutableStateOf<Bitmap?>(null) }
     var detectionCompleted by remember(capture.capturedAtMillis) {
         mutableStateOf(capture.initialDocument != null)
     }
     val capsuleEntrance = remember(capture.capturedAtMillis) {
-        Animatable(if (animEnabled) 0f else 1f)
+        Animatable(if (animEnabled || isLongCapture) 0f else 1f)
     }
 
     // Run offline privacy detection ONCE per capture without ever wiping manual edits or re-running on theme changes.
@@ -428,6 +447,37 @@ private fun EditorScreen(
         )
     }
 
+    val showScrollCaptureAction = serviceRunning &&
+        capture.source != CaptureSource.SYSTEM_SHARE &&
+        capture.source != CaptureSource.ANIMATION_SANDBOX &&
+        capture.source != CaptureSource.LONG_SANDBOX &&
+        !capture.reachedScrollEnd &&
+        capture.screenCount < LongScreenshotStitcher.DEFAULT_MAX_SCREENS
+
+    fun handleStartLongCapture() {
+        if (isBusy || isPlayingVeil) return
+        val service = SafeShotAccessibilityService.instance
+        if (service == null || !SafeShotAccessibilityService.isRunning.value) {
+            Toast.makeText(context, "Accessibility service is not active", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val started = service.startLongCaptureFromEditor(
+            LongCaptureStartRequest(
+                source = capture.source,
+                capturedAtMillis = capture.capturedAtMillis,
+                statusBarHeightPx = capture.statusBarHeightPx,
+                initialTiles = tiles,
+                initialDocument = uiState.document,
+                frame1NeedsScan = !detectionCompleted,
+                isDarkTheme = sessionIsDark,
+                screenCountSoFar = capture.screenCount
+            )
+        )
+        if (started) {
+            onClose()
+        }
+    }
+
     fun handleSave() {
         if (isScanning) {
             Toast.makeText(context, "Scanning for sensitive info…", Toast.LENGTH_SHORT).show()
@@ -450,8 +500,8 @@ private fun EditorScreen(
         val docSnapshot = uiState.document
         isSaving = true
         scope.launch {
-            val result = exporter.export(
-                original = bitmap,
+            val result = exporter.exportTiles(
+                tiles = tiles,
                 document = docSnapshot,
                 statusBarHeightPx = capture.statusBarHeightPx,
                 saveOriginal = CaptureSettingsStore.getSaveOriginalEnabled(context),
@@ -505,8 +555,8 @@ private fun EditorScreen(
             val docSnapshot = uiState.document
             isSharing = true
             scope.launch {
-                val result = exporter.exportToCacheForShare(
-                    original = bitmap,
+                val result = exporter.exportTilesToCacheForShare(
+                    tiles = tiles,
                     document = docSnapshot,
                     statusBarHeightPx = capture.statusBarHeightPx,
                     exportStyle = exportStyle,
@@ -546,8 +596,8 @@ private fun EditorScreen(
         val docSnapshot = uiState.document
         isSharing = true
         scope.launch {
-            val result = exporter.export(
-                original = bitmap,
+            val result = exporter.exportTiles(
+                tiles = tiles,
                 document = docSnapshot,
                 statusBarHeightPx = capture.statusBarHeightPx,
                 saveOriginal = CaptureSettingsStore.getSaveOriginalEnabled(context),
@@ -577,9 +627,9 @@ private fun EditorScreen(
             .background(Color.Black)
             .onSizeChanged { containerHeightPx = it.height }
     ) {
-        // Full-screen edge-to-edge interactive redaction canvas (synced mist + L-brackets)
+        // Full-screen edge-to-edge interactive redaction canvas (single or tiled long screenshot)
         EditorCanvas(
-            bitmap = bitmap,
+            tiles = tiles,
             document = uiState.document,
             selectedId = uiState.selectedId,
             statusBarHeightPx = capture.statusBarHeightPx,
@@ -591,7 +641,9 @@ private fun EditorScreen(
             onAddManualItem = { controller.addManualItem(it) },
             onPreviewBoundsChange = { id, rect -> controller.updateItemBoundsPreview(id, rect) },
             onCommitBoundsChange = { controller.commitBoundsChange() },
-            onRevertBoundsPreview = { controller.revertBoundsPreview() }
+            onRevertBoundsPreview = { controller.revertBoundsPreview() },
+            animateIntroScrollToTop = isLongCapture,
+            introReplayKey = longReplayGeneration
         )
 
         // Gemini LumaVeil OpenGL ES 3.0 transition overlay (Phase 1 wave -> Phase 2 Apparition reveal)
@@ -646,6 +698,30 @@ private fun EditorScreen(
             }
         }
 
+        // Long-screenshot sandbox quick replay pill (re-runs 400ms smooth scroll-to-top)
+        if (capture.source == CaptureSource.LONG_SANDBOX) {
+            val replayBg = if (sessionIsDark) Color(0xD923252A) else Color(0xF0F7F8FA)
+            val replayBorder = if (sessionIsDark) Color.White.copy(alpha = 0.16f) else Color(0x1F0F172A)
+            val replayText = if (sessionIsDark) Color.White else Color(0xFF181A1F)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = with(density) { (topAnchorY).toDp() }, end = 16.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(replayBg)
+                    .border(0.8.dp, replayBorder, RoundedCornerShape(999.dp))
+                    .clickable { longReplayGeneration += 1 }
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "↻ Replay Scroll (${capture.screenCount}屏)",
+                    color = replayText,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
         // Draggable Samsung One UI-style floating pill capsule (synced Light/Dark theme)
         Box(
             modifier = Modifier
@@ -666,10 +742,12 @@ private fun EditorScreen(
                 isDarkTheme = sessionIsDark,
                 canUndo = uiState.canUndo && !isBusy && !isPlayingVeil,
                 canRedo = uiState.canRedo && !isBusy && !isPlayingVeil,
+                showScrollCapture = showScrollCaptureAction,
                 isSaving = isSaving,
                 isSharing = isSharing,
                 isScanning = isScanning,
                 isBusy = isBusy || isPlayingVeil,
+                onScrollCapture = { handleStartLongCapture() },
                 onUndo = { controller.undo() },
                 onRedo = { controller.redo() },
                 onSave = { handleSave() },
@@ -715,10 +793,12 @@ private fun OneUiFloatingCapsule(
     isDarkTheme: Boolean,
     canUndo: Boolean,
     canRedo: Boolean,
+    showScrollCapture: Boolean,
     isSaving: Boolean,
     isSharing: Boolean,
     isScanning: Boolean,
     isBusy: Boolean,
+    onScrollCapture: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onSave: () -> Unit,
@@ -787,6 +867,17 @@ private fun OneUiFloatingCapsule(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            if (showScrollCapture) {
+                CapsuleIconButton(
+                    enabled = !isBusy,
+                    baseColor = iconBaseColor,
+                    contentDescription = "Scroll capture",
+                    onClick = onScrollCapture
+                ) { tint ->
+                    OneUiScrollCaptureIcon(tint = tint)
+                }
+            }
+
             CapsuleIconButton(
                 enabled = canUndo,
                 baseColor = iconBaseColor,
@@ -874,6 +965,36 @@ private fun CapsuleIconButton(
 /**
  * Unified Samsung One UI thin-stroke icon set (22dp, ~1.9dp rounded stroke).
  */
+@Composable
+private fun OneUiScrollCaptureIcon(tint: Color) {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val frame = Path().apply {
+            // Rounded open-bottom capture frame
+            moveTo(w * 0.22f, h * 0.62f)
+            lineTo(w * 0.22f, h * 0.28f)
+            cubicTo(w * 0.22f, h * 0.20f, w * 0.26f, h * 0.16f, w * 0.34f, h * 0.16f)
+            lineTo(w * 0.66f, h * 0.16f)
+            cubicTo(w * 0.74f, h * 0.16f, w * 0.78f, h * 0.20f, w * 0.78f, h * 0.28f)
+            lineTo(w * 0.78f, h * 0.62f)
+        }
+        drawPath(path = frame, color = tint, style = stroke)
+
+        val chevrons = Path().apply {
+            moveTo(w * 0.36f, h * 0.44f)
+            lineTo(w * 0.50f, h * 0.58f)
+            lineTo(w * 0.64f, h * 0.44f)
+
+            moveTo(w * 0.36f, h * 0.68f)
+            lineTo(w * 0.50f, h * 0.82f)
+            lineTo(w * 0.64f, h * 0.68f)
+        }
+        drawPath(path = chevrons, color = tint, style = stroke)
+    }
+}
+
 @Composable
 private fun OneUiUndoIcon(tint: Color) {
     Canvas(modifier = Modifier.size(22.dp)) {

@@ -124,6 +124,14 @@ class MainActivity : ComponentActivity() {
                         )
                         CaptureSessionStore.update(sample)
                         startActivity(Intent(this, EditorActivity::class.java))
+                    },
+                    onLaunchLongCaptureSandbox = { preferDark ->
+                        val sample = AnimationSandboxGenerator.buildLongSampleCapture(
+                            context = this,
+                            preferDarkSample = preferDark
+                        )
+                        CaptureSessionStore.update(sample)
+                        startActivity(Intent(this, EditorActivity::class.java))
                     }
                 )
             }
@@ -192,7 +200,8 @@ private fun MainSetupScreen(
     onOpenAppDetails: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
-    onLaunchAnimationSandbox: (Boolean) -> Unit
+    onLaunchAnimationSandbox: (Boolean) -> Unit,
+    onLaunchLongCaptureSandbox: (Boolean) -> Unit
 ) {
     MaterialTheme(
         colorScheme = MaterialTheme.colorScheme,
@@ -202,7 +211,8 @@ private fun MainSetupScreen(
             onOpenAppDetails = onOpenAppDetails,
             onOpenAccessibilitySettings = onOpenAccessibilitySettings,
             onRequestBatteryUnrestricted = onRequestBatteryUnrestricted,
-            onLaunchAnimationSandbox = onLaunchAnimationSandbox
+            onLaunchAnimationSandbox = onLaunchAnimationSandbox,
+            onLaunchLongCaptureSandbox = onLaunchLongCaptureSandbox
         )
     }
 }
@@ -212,7 +222,8 @@ private fun MainSetupScreenContent(
     onOpenAppDetails: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onRequestBatteryUnrestricted: () -> Unit,
-    onLaunchAnimationSandbox: (Boolean) -> Unit
+    onLaunchAnimationSandbox: (Boolean) -> Unit,
+    onLaunchLongCaptureSandbox: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -614,6 +625,21 @@ private fun MainSetupScreenContent(
                             LumaVeilThemeMode.RANDOM -> Random.nextBoolean()
                         }
                         onLaunchAnimationSandbox(preferDark)
+                    }
+                )
+                OneUiInsetDivider()
+                OneUiActionRow(
+                    title = "Preview long-capture editor",
+                    subtitle = "Test 5-screen tiled scrolling, ±25° swipe gestures, and 400ms scroll-to-top.",
+                    onClick = {
+                        val preferDark = when (animThemeMode) {
+                            LumaVeilThemeMode.SYSTEM -> systemDark
+                            LumaVeilThemeMode.DARK -> true
+                            LumaVeilThemeMode.LIGHT -> false
+                            LumaVeilThemeMode.ALTERNATE -> systemDark
+                            LumaVeilThemeMode.RANDOM -> Random.nextBoolean()
+                        }
+                        onLaunchLongCaptureSandbox(preferDark)
                     }
                 )
             }
