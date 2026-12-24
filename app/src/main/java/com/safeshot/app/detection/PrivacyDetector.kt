@@ -19,14 +19,25 @@ object PrivacyDetectorRegistry {
     @Volatile
     var activeDetector: PrivacyDetector? = MlKitPrivacyDetector()
 
+    @Volatile
+    private var configuredAppContext: Context? = null
+
+    private val configLock = Any()
+
     /**
-     * Installs an [MlKitPrivacyDetector] wired to dynamically read active keywords from
-     * [AlwaysHideKeywordStore] on every [PrivacyDetector.detect] call.
+     * Idempotently installs an [MlKitPrivacyDetector] wired to dynamically read active keywords
+     * from [AlwaysHideKeywordStore] on every [PrivacyDetector.detect] call.
      */
     fun configure(context: Context) {
         val appContext = context.applicationContext
-        activeDetector = MlKitPrivacyDetector {
-            AlwaysHideKeywordStore.getActiveTerms(appContext)
+        if (configuredAppContext != null) return
+        synchronized(configLock) {
+            if (configuredAppContext != null) return
+            configuredAppContext = appContext
+            activeDetector = MlKitPrivacyDetector {
+                val ctx = configuredAppContext ?: appContext
+                AlwaysHideKeywordStore.getActiveTerms(ctx)
+            }
         }
     }
 }

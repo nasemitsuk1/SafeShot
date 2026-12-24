@@ -34,6 +34,7 @@ object AlwaysHideKeywordStore {
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val GCM_IV_LENGTH_BYTES = 12
     private const val GCM_TAG_LENGTH_BITS = 128
+    private const val GCM_MIN_PAYLOAD_BYTES = GCM_IV_LENGTH_BYTES + (GCM_TAG_LENGTH_BITS / 8)
 
     private const val PREFS_NAME = "safeshot_always_hide_prefs"
     private const val KEY_ENCRYPTED_PAYLOAD = "encrypted_keywords_v1"
@@ -71,8 +72,7 @@ object AlwaysHideKeywordStore {
             return if (!existing.enabled) {
                 val reEnabled = existing.copy(enabled = true)
                 current[existingIdx] = reEnabled
-                writeAllLocked(appContext, current)
-                reEnabled
+                if (writeAllLocked(appContext, current)) reEnabled else null
             } else {
                 null
             }
@@ -85,8 +85,7 @@ object AlwaysHideKeywordStore {
             createdAtMillis = System.currentTimeMillis()
         )
         current.add(added)
-        writeAllLocked(appContext, current)
-        return added
+        return if (writeAllLocked(appContext, current)) added else null
     }
 
     fun setEnabled(context: Context, id: String, enabled: Boolean): List<AlwaysHideKeyword> =
@@ -102,8 +101,8 @@ object AlwaysHideKeywordStore {
                     item
                 }
             }
-            if (changed) {
-                writeAllLocked(appContext, updated)
+            if (changed && !writeAllLocked(appContext, updated)) {
+                return@synchronized current
             }
             updated
         }
@@ -112,8 +111,8 @@ object AlwaysHideKeywordStore {
         val appContext = context.applicationContext
         val current = readAllLocked(appContext)
         val updated = current.filterNot { it.id == id }
-        if (updated.size != current.size) {
-            writeAllLocked(appContext, updated)
+        if (updated.size != current.size && !writeAllLocked(appContext, updated)) {
+            return@synchronized current
         }
         updated
     }
@@ -133,7 +132,7 @@ object AlwaysHideKeywordStore {
 
         return try {
             val combined = Base64.decode(encoded, Base64.NO_WRAP)
-            if (combined.size <= GCM_IV_LENGTH_BYTES) {
+            if (combined.size <= GCM_MIN_PAYLOAD_BYTES) {
                 throw IllegalArgumentException("Corrupted encrypted keyword payload length")
             }
             val iv = combined.copyOfRange(0, GCM_IV_LENGTH_BYTES)
@@ -152,24 +151,30 @@ object AlwaysHideKeywordStore {
         }
     }
 
-    private fun writeAllLocked(appContext: Context, items: List<AlwaysHideKeyword>) {
+    private fun writeAllLocked(appContext: Context, items: List<AlwaysHideKeyword>): Boolean {
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (items.isEmpty()) {
             prefs.edit().remove(KEY_ENCRYPTED_PAYLOAD).apply()
-            return
+            return true
         }
 
         val plaintextBytes = serializeJson(items).toByteArray(Charsets.UTF_8)
         val combined = try {
             encryptWithKey(getOrCreateKey(), plaintextBytes)
-        } catch (e: GeneralSecurityException) {
+        } catch (e: Exception) {
             Log.w(TAG, "Keystore encryption failed; regenerating key and retrying", e)
             deleteKeySilently()
-            encryptWithKey(generateKey(), plaintextBytes)
+            try {
+                encryptWithKey(generateKey(), plaintextBytes)
+            } catch (retryError: Exception) {
+                Log.e(TAG, "Keystore encryption retry failed; aborting write", retryError)
+                return false
+            }
         }
 
         val encoded = Base64.encodeToString(combined, Base64.NO_WRAP)
         prefs.edit().putString(KEY_ENCRYPTED_PAYLOAD, encoded).apply()
+        return true
     }
 
     private fun encryptWithKey(secretKey: SecretKey, plaintext: ByteArray): ByteArray {

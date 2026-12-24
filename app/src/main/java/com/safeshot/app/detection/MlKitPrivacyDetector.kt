@@ -159,9 +159,25 @@ class MlKitPrivacyDetector @JvmOverloads constructor(
                     candidate.label == customLabel -> true
                     else -> existing.label == "Account ID" && candidate.label != "Account ID"
                 }
-                if (preferCandidate) {
-                    kept[existingIdx] = candidate
+                val winner = if (preferCandidate) candidate else existing
+                val loser = if (preferCandidate) existing else candidate
+                val resolved = if (
+                    computeIoU(winner.bounds, loser.bounds) < 0.65f &&
+                    isMostlyContained(winner.bounds, loser.bounds)
+                ) {
+                    // Preserve full coverage when a smaller winner (e.g. Custom Keyword) is inside a larger sensitive box
+                    winner.copy(
+                        bounds = RectF(
+                            min(winner.bounds.left, loser.bounds.left),
+                            min(winner.bounds.top, loser.bounds.top),
+                            max(winner.bounds.right, loser.bounds.right),
+                            max(winner.bounds.bottom, loser.bounds.bottom)
+                        )
+                    )
+                } else {
+                    winner
                 }
+                kept[existingIdx] = resolved
             }
         }
         return kept
