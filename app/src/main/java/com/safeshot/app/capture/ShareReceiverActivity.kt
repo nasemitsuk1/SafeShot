@@ -39,7 +39,8 @@ class ShareReceiverActivity : Activity() {
                         title = "No Image Received",
                         detail = "The incoming share Intent did not contain a valid image URI."
                     )
-                )
+                ),
+                context = applicationContext
             )
         } else {
             try {
@@ -56,7 +57,8 @@ class ShareReceiverActivity : Activity() {
                         elapsedMs = SystemClock.elapsedRealtime() - start,
                         appliedDelayMs = 0L,
                         statusBarHeightPx = statusBarPx
-                    )
+                    ),
+                    context = applicationContext
                 )
             } catch (e: Throwable) {
                 CaptureSessionStore.update(
@@ -72,7 +74,8 @@ class ShareReceiverActivity : Activity() {
                             title = "Image Decode Failed",
                             detail = e.localizedMessage ?: "Unable to decode the shared image."
                         )
-                    )
+                    ),
+                    context = applicationContext
                 )
             }
         }

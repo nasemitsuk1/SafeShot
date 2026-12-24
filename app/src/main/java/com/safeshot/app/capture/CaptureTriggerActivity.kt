@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
 import com.safeshot.app.model.CaptureSource
@@ -38,12 +39,26 @@ class CaptureTriggerActivity : Activity() {
             ?: CaptureSource.OHO_SHORTCUT
 
         val service = SafeShotAccessibilityService.instance
-        if (service == null) {
-            Toast.makeText(this, "Enable SafeShot Accessibility Service first", Toast.LENGTH_SHORT).show()
-            val setupIntent = Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val isAlive = service != null && SafeShotAccessibilityService.isRunning.value
+        if (!isAlive) {
+            if (SafeShotAccessibilityService.isEnabledInSystemSettings(this)) {
+                Toast.makeText(
+                    this,
+                    "SafeShot service needs a restart — toggle it Off and On in Accessibility settings",
+                    Toast.LENGTH_LONG
+                ).show()
+                startActivity(
+                    Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+            } else {
+                Toast.makeText(this, "Enable SafeShot Accessibility Service first", Toast.LENGTH_SHORT).show()
+                val setupIntent = Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                }
+                startActivity(setupIntent)
             }
-            startActivity(setupIntent)
             finishSilently()
             return
         }

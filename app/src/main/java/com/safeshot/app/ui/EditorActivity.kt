@@ -109,6 +109,8 @@ class EditorActivity : ComponentActivity() {
         }
 
         super.onCreate(savedInstanceState)
+        PrivacyDetectorRegistry.configure(applicationContext)
+        CaptureSessionStore.restoreIfEmpty(applicationContext)
         requestHighRefreshRate()
         enableEdgeToEdge()
         setContent {
@@ -228,6 +230,7 @@ private fun EditorScreen(
     }
 
     var isPlayingVeil by remember(capture.capturedAtMillis) { mutableStateOf(animEnabled) }
+    var isScanning by remember(capture.capturedAtMillis) { mutableStateOf(capture.initialDocument == null) }
     var targetPreviewBitmap by remember(capture.capturedAtMillis) { mutableStateOf<Bitmap?>(null) }
     val capsuleEntrance = remember(capture.capturedAtMillis) {
         Animatable(if (animEnabled) 0f else 1f)
@@ -236,36 +239,45 @@ private fun EditorScreen(
     // Concurrent privacy detection + transition target bitmap preparation during Phase 1 wave
     LaunchedEffect(capture.capturedAtMillis, replayGeneration, sessionIsDark) {
         val densityScalar = density.density
-        val preparedBitmap = withContext(Dispatchers.Default) {
-            var activeDoc = if (replayGeneration == 0) initialBaseDocument else controller.uiState.value.document
-            if (replayGeneration == 0 && capture.initialDocument == null) {
-                val detected = runCatching {
-                    withTimeoutOrNull(1500L) {
-                        PrivacyDetectorRegistry.activeDetector?.detect(bitmap)
-                    }
-                }.getOrNull()
-                if (!detected.isNullOrEmpty()) {
-                    activeDoc = activeDoc.copy(items = detected)
-                    withContext(Dispatchers.Main) {
-                        controller.replaceBaseDocument(activeDoc)
+        if (replayGeneration == 0 && capture.initialDocument == null) {
+            isScanning = true
+        }
+        try {
+            val preparedBitmap = withContext(Dispatchers.Default) {
+                var activeDoc = if (replayGeneration == 0) initialBaseDocument else controller.uiState.value.document
+                if (replayGeneration == 0 && capture.initialDocument == null) {
+                    val detected = runCatching {
+                        withTimeoutOrNull(3000L) {
+                            PrivacyDetectorRegistry.activeDetector?.detect(bitmap)
+                        }
+                    }.getOrNull()
+                    if (!detected.isNullOrEmpty()) {
+                        activeDoc = activeDoc.copy(items = detected)
+                        withContext(Dispatchers.Main) {
+                            controller.replaceBaseDocument(activeDoc)
+                        }
                     }
                 }
+                EditorTransitionBitmapBuilder.buildTargetBitmap(
+                    original = bitmap,
+                    document = activeDoc,
+                    statusBarHeightPx = capture.statusBarHeightPx,
+                    density = densityScalar,
+                    isDarkTheme = sessionIsDark
+                )
             }
-            EditorTransitionBitmapBuilder.buildTargetBitmap(
-                original = bitmap,
-                document = activeDoc,
-                statusBarHeightPx = capture.statusBarHeightPx,
-                density = densityScalar,
-                isDarkTheme = sessionIsDark
-            )
+            targetPreviewBitmap = preparedBitmap
+        } finally {
+            isScanning = false
         }
-        targetPreviewBitmap = preparedBitmap
     }
 
     var documentRevision by remember(capture.capturedAtMillis) { mutableIntStateOf(0) }
     var lastObservedDocument by remember(capture.capturedAtMillis) { mutableStateOf(uiState.document) }
     var savedRevision by remember(capture.capturedAtMillis) { mutableIntStateOf(-1) }
     var lastRedactedUri by remember(capture.capturedAtMillis) { mutableStateOf<Uri?>(null) }
+    var shareCacheRevision by remember(capture.capturedAtMillis) { mutableIntStateOf(-1) }
+    var lastShareCacheUri by remember(capture.capturedAtMillis) { mutableStateOf<Uri?>(null) }
 
     var isSaving by remember { mutableStateOf(false) }
     var isSharing by remember { mutableStateOf(false) }
@@ -339,6 +351,10 @@ private fun EditorScreen(
     }
 
     fun handleSave() {
+        if (isScanning) {
+            Toast.makeText(context, "Scanning for sensitive info…", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (isBusy) return
         if (savedRevision == documentRevision && lastRedactedUri != null) {
             Toast.makeText(context, "Saved", Toast.LENGTH_SHORT).show()
@@ -370,7 +386,42 @@ private fun EditorScreen(
     }
 
     fun handleShare() {
+        if (isScanning) {
+            Toast.makeText(context, "Scanning for sensitive info…", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (isBusy) return
+
+        val shareOnly = CaptureSettingsStore.getShareOnlyDefault(context)
+        if (shareOnly) {
+            val cachedShareUri = lastShareCacheUri
+            if (shareCacheRevision == documentRevision && cachedShareUri != null) {
+                onLaunchShare(cachedShareUri)
+                return
+            }
+            val revSnapshot = documentRevision
+            val docSnapshot = uiState.document
+            isSharing = true
+            scope.launch {
+                val result = exporter.exportToCacheForShare(
+                    original = bitmap,
+                    document = docSnapshot,
+                    statusBarHeightPx = capture.statusBarHeightPx,
+                    exportStyle = exportStyle,
+                    isDarkTheme = sessionIsDark
+                )
+                isSharing = false
+                result.onSuccess { cacheResult ->
+                    shareCacheRevision = revSnapshot
+                    lastShareCacheUri = cacheResult.uri
+                    onLaunchShare(cacheResult.uri)
+                }.onFailure {
+                    Toast.makeText(context, "Failed to prepare share", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+
         val cachedUri = lastRedactedUri
         if (savedRevision == documentRevision && cachedUri != null) {
             onLaunchShare(cachedUri)
@@ -487,6 +538,7 @@ private fun EditorScreen(
                 canRedo = uiState.canRedo && !isBusy && !isPlayingVeil,
                 isSaving = isSaving,
                 isSharing = isSharing,
+                isScanning = isScanning,
                 isBusy = isBusy || isPlayingVeil,
                 onUndo = { controller.undo() },
                 onRedo = { controller.redo() },
@@ -535,6 +587,7 @@ private fun OneUiFloatingCapsule(
     canRedo: Boolean,
     isSaving: Boolean,
     isSharing: Boolean,
+    isScanning: Boolean,
     isBusy: Boolean,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
@@ -623,7 +676,7 @@ private fun OneUiFloatingCapsule(
             }
 
             CapsuleIconButton(
-                enabled = !isBusy,
+                enabled = !isBusy && !isScanning,
                 baseColor = iconBaseColor,
                 contentDescription = "Save",
                 onClick = onSave
@@ -640,7 +693,7 @@ private fun OneUiFloatingCapsule(
             }
 
             CapsuleIconButton(
-                enabled = !isBusy,
+                enabled = !isBusy && !isScanning,
                 baseColor = iconBaseColor,
                 contentDescription = "Share",
                 onClick = onShare

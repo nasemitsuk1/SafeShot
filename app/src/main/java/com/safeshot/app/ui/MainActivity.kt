@@ -1,15 +1,20 @@
 package com.safeshot.app.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -21,16 +26,20 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -40,18 +49,23 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,7 +87,15 @@ import com.safeshot.app.animation.RedactionExportStyle
 import com.safeshot.app.capture.CaptureSessionStore
 import com.safeshot.app.capture.CaptureSettingsStore
 import com.safeshot.app.capture.SafeShotAccessibilityService
+import com.safeshot.app.detection.AlwaysHideKeyword
+import com.safeshot.app.detection.AlwaysHideKeywordStore
+import com.safeshot.app.detection.PrivacyDetectorRegistry
+import com.safeshot.app.export.MediaStoreSafeExporter
 import com.safeshot.app.model.CaptureSource
+import com.safeshot.app.notification.LiveCaptureCapsuleManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToLong
 import kotlin.random.Random
@@ -81,6 +103,7 @@ import kotlin.random.Random
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PrivacyDetectorRegistry.configure(applicationContext)
         enableEdgeToEdge()
         setContent {
             SafeShotTheme {
@@ -204,6 +227,7 @@ private fun MainSetupScreenContent(
     val lifecycleOwner = LocalLifecycleOwner.current
     val systemDark = isSystemInDarkTheme()
     val colors = LocalOneUiColors.current
+    val scope = rememberCoroutineScope()
     val isServiceRunning by SafeShotAccessibilityService.isRunning.collectAsState()
 
     var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
@@ -211,6 +235,14 @@ private fun MainSetupScreenContent(
     var saveOriginal by remember { mutableStateOf(CaptureSettingsStore.getSaveOriginalEnabled(context)) }
     var exportStyle by remember { mutableStateOf(CaptureSettingsStore.getRedactionExportStyle(context)) }
     var autoCropStatusBar by remember { mutableStateOf(CaptureSettingsStore.getAutoCropStatusBar(context)) }
+    var shareOnlyDefault by remember { mutableStateOf(CaptureSettingsStore.getShareOnlyDefault(context)) }
+    var liveCapsuleEnabled by remember { mutableStateOf(CaptureSettingsStore.getLiveCapsuleModeEnabled(context)) }
+    var hasNotifPermission by remember { mutableStateOf(LiveCaptureCapsuleManager.hasPostNotificationsPermission(context)) }
+    var canPromote by remember { mutableStateOf(LiveCaptureCapsuleManager.canPostPromotedNotifications(context)) }
+    var isTestingCapsule by remember { mutableStateOf(false) }
+    var keywords by remember { mutableStateOf(AlwaysHideKeywordStore.getAll(context)) }
+    var newKeywordText by remember { mutableStateOf("") }
+
     var animEnabled by remember { mutableStateOf(CaptureSettingsStore.getAnimationEnabled(context)) }
     var animDurationMs by remember { mutableFloatStateOf(CaptureSettingsStore.getAnimationDurationMs(context).toFloat()) }
     var animThemeMode by remember { mutableStateOf(CaptureSettingsStore.getAnimationThemeMode(context)) }
@@ -220,6 +252,32 @@ private fun MainSetupScreenContent(
     var showThemeModeDialog by remember { mutableStateOf(false) }
     var showTriggerGuideDialog by remember { mutableStateOf(false) }
     var showSetupDialog by remember { mutableStateOf(false) }
+    var showKeywordsDialog by remember { mutableStateOf(false) }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotifPermission = LiveCaptureCapsuleManager.hasPostNotificationsPermission(context)
+        canPromote = LiveCaptureCapsuleManager.canPostPromotedNotifications(context)
+        if (granted) {
+            liveCapsuleEnabled = true
+            CaptureSettingsStore.setLiveCapsuleModeEnabled(context, true)
+        } else {
+            liveCapsuleEnabled = false
+            CaptureSettingsStore.setLiveCapsuleModeEnabled(context, false)
+            Toast.makeText(
+                context,
+                "Notification permission is required for 60s Live Capsule.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            MediaStoreSafeExporter.cleanupExpiredShareCache(context.applicationContext)
+        }
+    }
 
     val scrollState = rememberScrollState()
     // Calibrated to SM_S9370 One UI 9 Settings geometry (title ~148dp, first card/pill ~291dp from screen top)
@@ -240,6 +298,8 @@ private fun MainSetupScreenContent(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 batteryExempt = isIgnoringBatteryOptimizations(context)
+                hasNotifPermission = LiveCaptureCapsuleManager.hasPostNotificationsPermission(context)
+                canPromote = LiveCaptureCapsuleManager.canPostPromotedNotifications(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -387,6 +447,144 @@ private fun MainSetupScreenContent(
                         CaptureSettingsStore.setAutoCropStatusBar(context, enabled)
                     }
                 )
+            }
+
+            // Group 1b: Privacy & Quick Share
+            val activeKeywordCount = keywords.count { it.enabled }
+            OneUiSectionHeader(title = "Privacy & sharing")
+            OneUiGroupCard {
+                OneUiActionRow(
+                    title = "Always-Hide Keywords",
+                    subtitle = if (activeKeywordCount == 0) {
+                        "No active keywords · Encrypted with Android Keystore."
+                    } else {
+                        "$activeKeywordCount active · Always masked on-device."
+                    },
+                    valueText = activeKeywordCount.toString(),
+                    showChevron = true,
+                    onClick = { showKeywordsDialog = true }
+                )
+                OneUiInsetDivider()
+                OneUiSwitchRow(
+                    title = "Share without saving to gallery",
+                    subtitle = if (shareOnlyDefault) {
+                        "Share exports to app cache only; zero MediaStore gallery writes."
+                    } else {
+                        "Share saves a redacted copy to Pictures/SafeShot first."
+                    },
+                    checked = shareOnlyDefault,
+                    onCheckedChange = { enabled ->
+                        shareOnlyDefault = enabled
+                        CaptureSettingsStore.setShareOnlyDefault(context, enabled)
+                    }
+                )
+                OneUiInsetDivider()
+                val capsuleSubtitle = when {
+                    !hasNotifPermission -> "Notification permission required for Now Bar capsule."
+                    Build.VERSION.SDK_INT >= 36 && canPromote ->
+                        "Promoted Live Updates active · Auto-clears in 60s."
+                    Build.VERSION.SDK_INT >= 36 ->
+                        "Notifications granted · Promoted ongoing disabled in system."
+                    else -> "Shows 60s countdown notification without opening Editor."
+                }
+                OneUiSwitchRow(
+                    title = "60s Now Bar Quick-Share Capsule",
+                    subtitle = capsuleSubtitle,
+                    checked = liveCapsuleEnabled && hasNotifPermission,
+                    onCheckedChange = { enabled ->
+                        if (!enabled) {
+                            liveCapsuleEnabled = false
+                            CaptureSettingsStore.setLiveCapsuleModeEnabled(context, false)
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            !LiveCaptureCapsuleManager.hasPostNotificationsPermission(context)
+                        ) {
+                            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            hasNotifPermission = true
+                            liveCapsuleEnabled = true
+                            CaptureSettingsStore.setLiveCapsuleModeEnabled(context, true)
+                        }
+                    }
+                )
+                OneUiInsetDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            horizontal = OneUiTokens.RowHorizontalPadding,
+                            vertical = 12.dp
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Test 60s Capsule",
+                            color = colors.textPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Posts a sample redacted capsule to Now Bar.",
+                            color = colors.textSecondary,
+                            fontSize = 13.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                    FilledTonalButton(
+                        enabled = !isTestingCapsule,
+                        shape = RoundedCornerShape(percent = 50),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = colors.masterPill,
+                            contentColor = colors.textPrimary
+                        ),
+                        onClick = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !LiveCaptureCapsuleManager.hasPostNotificationsPermission(context)
+                            ) {
+                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                return@FilledTonalButton
+                            }
+                            isTestingCapsule = true
+                            scope.launch {
+                                val appContext = context.applicationContext
+                                val posted = withContext(Dispatchers.Default) {
+                                    val sample = AnimationSandboxGenerator.buildSampleCapture(
+                                        context = appContext,
+                                        preferDarkSample = systemDark
+                                    )
+                                    val sampleBitmap = sample.bitmap ?: return@withContext false
+                                    val doc = sample.initialDocument ?: return@withContext false
+                                    val exported = MediaStoreSafeExporter(appContext).exportToCacheForShare(
+                                        original = sampleBitmap,
+                                        document = doc,
+                                        statusBarHeightPx = sample.statusBarHeightPx,
+                                        exportStyle = exportStyle,
+                                        isDarkTheme = systemDark
+                                    ).getOrNull() ?: return@withContext false
+                                    val shown = LiveCaptureCapsuleManager.showCountdownCapsule(
+                                        context = appContext,
+                                        shareFilePath = exported.file.absolutePath,
+                                        shareUri = exported.uri,
+                                        maskedCount = doc.items.count { it.isEnabled }
+                                    )
+                                    if (!shown) {
+                                        MediaStoreSafeExporter.deleteShareCacheFile(exported.file)
+                                    }
+                                    shown
+                                }
+                                isTestingCapsule = false
+                                Toast.makeText(
+                                    context,
+                                    if (posted) "60s Live Capsule posted" else "Failed to post Live Capsule",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    ) {
+                        Text(if (isTestingCapsule) "Posting…" else "Test 60s Capsule", fontSize = 13.sp)
+                    }
+                }
             }
 
             // Group 2: LumaVeil transition
@@ -628,6 +826,136 @@ private fun MainSetupScreenContent(
                     title = "3. System Share (No Accessibility)",
                     detail = "Take a regular screenshot -> tap Share -> Redact with SafeShot."
                 )
+            }
+        }
+    }
+
+    if (showKeywordsDialog) {
+        OneUiBottomDialog(
+            title = "Always-Hide Keywords",
+            dismissText = "Done",
+            onDismiss = {
+                newKeywordText = ""
+                showKeywordsDialog = false
+            }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Any text matching these terms is automatically masked on-device (AES-256-GCM encrypted).",
+                    color = colors.textSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = newKeywordText,
+                        onValueChange = { newKeywordText = it },
+                        placeholder = { Text("Add name, email, or secret…", fontSize = 14.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                    Button(
+                        onClick = {
+                            val trimmed = newKeywordText.trim()
+                            if (trimmed.isNotEmpty()) {
+                                val added = AlwaysHideKeywordStore.add(context, trimmed)
+                                keywords = AlwaysHideKeywordStore.getAll(context)
+                                if (added != null) {
+                                    newKeywordText = ""
+                                } else {
+                                    Toast.makeText(
+                                        context,
+                                        "Keyword already active or could not be saved",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        },
+                        enabled = newKeywordText.isNotBlank(),
+                        shape = RoundedCornerShape(percent = 50),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Add keyword"
+                        )
+                    }
+                }
+
+                if (keywords.isEmpty()) {
+                    Text(
+                        text = "No keywords added yet.",
+                        color = colors.textSecondary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        keywords.forEach { item: AlwaysHideKeyword ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = item.term,
+                                    color = colors.textPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Switch(
+                                    checked = item.enabled,
+                                    onCheckedChange = { enabled ->
+                                        keywords = AlwaysHideKeywordStore.setEnabled(
+                                            context = context,
+                                            id = item.id,
+                                            enabled = enabled
+                                        )
+                                    },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = colors.switchThumb,
+                                        checkedTrackColor = colors.accent,
+                                        uncheckedThumbColor = colors.switchThumb,
+                                        uncheckedTrackColor = colors.switchTrackOff
+                                    )
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                IconButton(
+                                    onClick = {
+                                        keywords = AlwaysHideKeywordStore.remove(context, item.id)
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Delete ${item.term}",
+                                        tint = colors.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

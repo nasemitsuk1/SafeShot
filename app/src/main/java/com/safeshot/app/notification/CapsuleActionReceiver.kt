@@ -22,7 +22,7 @@ class CapsuleActionReceiver : BroadcastReceiver() {
             expectedToken = sessionToken,
             fallbackFilePath = fallbackFilePath
         )
-        CaptureSessionStore.clear()
+        CaptureSessionStore.clear(context)
     }
 
     companion object {
