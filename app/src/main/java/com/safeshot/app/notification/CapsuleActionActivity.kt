@@ -21,12 +21,7 @@ class CapsuleActionActivity : Activity() {
 
         when (action) {
             CapsuleActionReceiver.ACTION_SHARE -> {
-                LiveCaptureCapsuleManager.dismiss(
-                    context = this,
-                    deleteFile = false,
-                    expectedToken = sessionToken,
-                    fallbackFilePath = fallbackFilePath
-                )
+                // Keep the 60s capsule alive after sharing so the user can send to a second app.
                 val uri = extractUri(intent)
                 if (uri != null) {
                     val sendIntent = Intent(Intent.ACTION_SEND).apply {

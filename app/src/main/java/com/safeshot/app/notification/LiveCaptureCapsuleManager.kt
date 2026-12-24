@@ -81,10 +81,11 @@ object LiveCaptureCapsuleManager {
 
     fun showCountdownCapsule(
         context: Context,
-        shareFilePath: String,
+        shareFilePath: String?,
         shareUri: Uri,
         maskedCount: Int,
-        durationMs: Long = DEFAULT_DURATION_MS
+        durationMs: Long = DEFAULT_DURATION_MS,
+        isGallerySaved: Boolean = shareFilePath.isNullOrBlank()
     ): Boolean {
         val appContext = context.applicationContext
         if (!hasPostNotificationsPermission(appContext)) {
@@ -97,14 +98,15 @@ object LiveCaptureCapsuleManager {
         ensureChannel(appContext)
 
         val safeDurationMs = durationMs.coerceAtLeast(1_000L)
+        val normalizedFilePath = shareFilePath?.takeIf { it.isNotBlank() }
         val token: Long
         val supersededPath: String?
         synchronized(stateLock) {
             pendingCleanupRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingCleanupRunnable = null
-            supersededPath = activeFilePath?.takeIf { it != shareFilePath }
+            supersededPath = activeFilePath?.takeIf { it != normalizedFilePath }
             token = nextSessionToken()
-            activeFilePath = shareFilePath
+            activeFilePath = normalizedFilePath
         }
         deleteCacheFileSafely(appContext, supersededPath)
 
@@ -112,7 +114,7 @@ object LiveCaptureCapsuleManager {
             context = appContext,
             action = CapsuleActionReceiver.ACTION_EDIT,
             requestCode = REQUEST_CODE_CONTENT,
-            shareFilePath = shareFilePath,
+            shareFilePath = normalizedFilePath,
             shareUri = shareUri,
             sessionToken = token
         )
@@ -120,7 +122,7 @@ object LiveCaptureCapsuleManager {
             context = appContext,
             action = CapsuleActionReceiver.ACTION_SHARE,
             requestCode = REQUEST_CODE_SHARE,
-            shareFilePath = shareFilePath,
+            shareFilePath = normalizedFilePath,
             shareUri = shareUri,
             sessionToken = token
         )
@@ -128,14 +130,14 @@ object LiveCaptureCapsuleManager {
             context = appContext,
             action = CapsuleActionReceiver.ACTION_EDIT,
             requestCode = REQUEST_CODE_EDIT,
-            shareFilePath = shareFilePath,
+            shareFilePath = normalizedFilePath,
             shareUri = shareUri,
             sessionToken = token
         )
         val discardPendingIntent = buildBroadcastDiscardPendingIntent(
             context = appContext,
             requestCode = REQUEST_CODE_DISCARD,
-            shareFilePath = shareFilePath,
+            shareFilePath = normalizedFilePath,
             shareUri = shareUri,
             sessionToken = token
         )
@@ -164,11 +166,16 @@ object LiveCaptureCapsuleManager {
         }
         val durationSeconds = (safeDurationMs / 1_000L).coerceAtLeast(1L)
         val expiresAtWallMs = System.currentTimeMillis() + safeDurationMs
+        val statusText = if (isGallerySaved) {
+            "Auto-clears in ${durationSeconds}s · Saved to Pictures/SafeShot"
+        } else {
+            "Auto-clears in ${durationSeconds}s · Not saved to gallery"
+        }
 
         val builder = Notification.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_safeshot)
             .setContentTitle(title)
-            .setContentText("Auto-clears in ${durationSeconds}s · Not saved to gallery")
+            .setContentText(statusText)
             .setContentIntent(contentEditPendingIntent)
             .setCategory(Notification.CATEGORY_STATUS)
             .setOngoing(true)
@@ -261,7 +268,7 @@ object LiveCaptureCapsuleManager {
         context: Context,
         action: String,
         requestCode: Int,
-        shareFilePath: String,
+        shareFilePath: String?,
         shareUri: Uri,
         sessionToken: Long
     ): PendingIntent {
@@ -269,7 +276,9 @@ object LiveCaptureCapsuleManager {
             this.action = action
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
             putExtra(CapsuleActionReceiver.EXTRA_ACTION, action)
-            putExtra(CapsuleActionReceiver.EXTRA_FILE_PATH, shareFilePath)
+            if (!shareFilePath.isNullOrBlank()) {
+                putExtra(CapsuleActionReceiver.EXTRA_FILE_PATH, shareFilePath)
+            }
             putExtra(CapsuleActionReceiver.EXTRA_URI, shareUri)
             putExtra(CapsuleActionReceiver.EXTRA_SESSION_TOKEN, sessionToken)
         }
@@ -284,14 +293,16 @@ object LiveCaptureCapsuleManager {
     private fun buildBroadcastDiscardPendingIntent(
         context: Context,
         requestCode: Int,
-        shareFilePath: String,
+        shareFilePath: String?,
         shareUri: Uri,
         sessionToken: Long
     ): PendingIntent {
         val intent = Intent(context, CapsuleActionReceiver::class.java).apply {
             this.action = CapsuleActionReceiver.ACTION_DISCARD
             putExtra(CapsuleActionReceiver.EXTRA_ACTION, CapsuleActionReceiver.ACTION_DISCARD)
-            putExtra(CapsuleActionReceiver.EXTRA_FILE_PATH, shareFilePath)
+            if (!shareFilePath.isNullOrBlank()) {
+                putExtra(CapsuleActionReceiver.EXTRA_FILE_PATH, shareFilePath)
+            }
             putExtra(CapsuleActionReceiver.EXTRA_URI, shareUri)
             putExtra(CapsuleActionReceiver.EXTRA_SESSION_TOKEN, sessionToken)
         }

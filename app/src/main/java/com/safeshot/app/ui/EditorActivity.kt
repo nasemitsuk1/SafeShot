@@ -89,6 +89,8 @@ import com.safeshot.app.export.MediaStoreSafeExporter
 import com.safeshot.app.model.CaptureResult
 import com.safeshot.app.model.CaptureSource
 import com.safeshot.app.model.EditorDocument
+import com.safeshot.app.notification.LiveCaptureCapsuleManager
+import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -305,6 +307,7 @@ private fun EditorScreen(
     var lastRedactedUri by remember(capture.capturedAtMillis) { mutableStateOf<Uri?>(null) }
     var shareCacheRevision by remember(capture.capturedAtMillis) { mutableIntStateOf(-1) }
     var lastShareCacheUri by remember(capture.capturedAtMillis) { mutableStateOf<Uri?>(null) }
+    var lastShareCacheFilePath by remember(capture.capturedAtMillis) { mutableStateOf<String?>(null) }
 
     var isSaving by remember { mutableStateOf(false) }
     var isSharing by remember { mutableStateOf(false) }
@@ -402,13 +405,43 @@ private fun EditorScreen(
         }
     }
 
+    fun maybePostLiveCapsule(
+        docSnapshot: EditorDocument,
+        shareUri: Uri,
+        shareFilePath: String?,
+        isGallerySaved: Boolean
+    ) {
+        if (!CaptureSettingsStore.getLiveCapsuleModeEnabled(context) ||
+            !LiveCaptureCapsuleManager.hasPostNotificationsPermission(context)
+        ) {
+            return
+        }
+        val appContext = context.applicationContext
+        // Persist latest manual edits so tapping Edit on the capsule restores them.
+        CaptureSessionStore.update(capture.copy(initialDocument = docSnapshot), appContext)
+        LiveCaptureCapsuleManager.showCountdownCapsule(
+            context = appContext,
+            shareFilePath = shareFilePath,
+            shareUri = shareUri,
+            maskedCount = docSnapshot.items.count { it.isEnabled },
+            isGallerySaved = isGallerySaved
+        )
+    }
+
     fun handleSave() {
         if (isScanning) {
             Toast.makeText(context, "Scanning for sensitive info…", Toast.LENGTH_SHORT).show()
             return
         }
         if (isBusy) return
-        if (savedRevision == documentRevision && lastRedactedUri != null) {
+        val cachedSavedUri = lastRedactedUri
+        if (savedRevision == documentRevision && cachedSavedUri != null) {
+            maybePostLiveCapsule(
+                docSnapshot = uiState.document,
+                shareUri = cachedSavedUri,
+                shareFilePath = null,
+                isGallerySaved = true
+            )
             Toast.makeText(context, "Saved", Toast.LENGTH_SHORT).show()
             onClose()
             return
@@ -429,6 +462,12 @@ private fun EditorScreen(
             result.onSuccess { exportResult ->
                 savedRevision = revSnapshot
                 lastRedactedUri = exportResult.redactedUri
+                maybePostLiveCapsule(
+                    docSnapshot = docSnapshot,
+                    shareUri = exportResult.redactedUri,
+                    shareFilePath = null,
+                    isGallerySaved = true
+                )
                 Toast.makeText(context, "Saved", Toast.LENGTH_SHORT).show()
                 onClose()
             }.onFailure {
@@ -447,7 +486,18 @@ private fun EditorScreen(
         val shareOnly = CaptureSettingsStore.getShareOnlyDefault(context)
         if (shareOnly) {
             val cachedShareUri = lastShareCacheUri
-            if (shareCacheRevision == documentRevision && cachedShareUri != null) {
+            val cachedSharePath = lastShareCacheFilePath
+            if (shareCacheRevision == documentRevision &&
+                cachedShareUri != null &&
+                cachedSharePath != null &&
+                File(cachedSharePath).isFile
+            ) {
+                maybePostLiveCapsule(
+                    docSnapshot = uiState.document,
+                    shareUri = cachedShareUri,
+                    shareFilePath = cachedSharePath,
+                    isGallerySaved = false
+                )
                 onLaunchShare(cachedShareUri)
                 return
             }
@@ -466,6 +516,13 @@ private fun EditorScreen(
                 result.onSuccess { cacheResult ->
                     shareCacheRevision = revSnapshot
                     lastShareCacheUri = cacheResult.uri
+                    lastShareCacheFilePath = cacheResult.file.absolutePath
+                    maybePostLiveCapsule(
+                        docSnapshot = docSnapshot,
+                        shareUri = cacheResult.uri,
+                        shareFilePath = cacheResult.file.absolutePath,
+                        isGallerySaved = false
+                    )
                     onLaunchShare(cacheResult.uri)
                 }.onFailure {
                     Toast.makeText(context, "Failed to prepare share", Toast.LENGTH_SHORT).show()
@@ -476,6 +533,12 @@ private fun EditorScreen(
 
         val cachedUri = lastRedactedUri
         if (savedRevision == documentRevision && cachedUri != null) {
+            maybePostLiveCapsule(
+                docSnapshot = uiState.document,
+                shareUri = cachedUri,
+                shareFilePath = null,
+                isGallerySaved = true
+            )
             onLaunchShare(cachedUri)
             return
         }
@@ -495,6 +558,12 @@ private fun EditorScreen(
             result.onSuccess { exportResult ->
                 savedRevision = revSnapshot
                 lastRedactedUri = exportResult.redactedUri
+                maybePostLiveCapsule(
+                    docSnapshot = docSnapshot,
+                    shareUri = exportResult.redactedUri,
+                    shareFilePath = null,
+                    isGallerySaved = true
+                )
                 onLaunchShare(exportResult.redactedUri)
             }.onFailure {
                 Toast.makeText(context, "Failed to save", Toast.LENGTH_SHORT).show()

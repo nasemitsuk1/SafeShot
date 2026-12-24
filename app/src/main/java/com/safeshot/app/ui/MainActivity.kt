@@ -464,10 +464,10 @@ private fun MainSetupScreenContent(
                 val capsuleSubtitle = when {
                     !hasNotifPermission -> "Notification permission required for Now Bar capsule."
                     Build.VERSION.SDK_INT >= 36 && canPromote ->
-                        "Promoted Live Updates active · Auto-clears in 60s."
+                        "Promoted Live Updates · Shows 60s capsule after Save or Share."
                     Build.VERSION.SDK_INT >= 36 ->
                         "Notifications granted · Promoted ongoing disabled in system."
-                    else -> "Shows 60s countdown notification without opening Editor."
+                    else -> "Shows 60s capsule after Save or Share; keeps transition animation."
                 }
                 OneUiSwitchRow(
                     title = "60s Now Bar Quick-Share Capsule",

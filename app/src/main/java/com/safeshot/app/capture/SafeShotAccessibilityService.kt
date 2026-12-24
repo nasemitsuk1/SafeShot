@@ -7,7 +7,6 @@ import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Handler
@@ -20,42 +19,25 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.safeshot.app.detection.PrivacyDetectorRegistry
-import com.safeshot.app.export.MediaStoreSafeExporter
 import com.safeshot.app.model.CaptureError
 import com.safeshot.app.model.CaptureResult
 import com.safeshot.app.model.CaptureSource
-import com.safeshot.app.model.EditorDocument
-import com.safeshot.app.notification.LiveCaptureCapsuleManager
 import com.safeshot.app.ui.CaptureDebugActivity
 import com.safeshot.app.ui.EditorActivity
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 
 class SafeShotAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val isCapturing = AtomicBoolean(false)
-    private var serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var activeCapsuleJob: Job? = null
     private var lastCaptureTimestamp = 0L
     private var accessibilityButtonCallback: AccessibilityButtonController.AccessibilityButtonCallback? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        serviceScope.cancel()
-        serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         isCapturing.set(false)
         PrivacyDetectorRegistry.configure(applicationContext)
         instance = this
@@ -100,9 +82,6 @@ class SafeShotAccessibilityService : AccessibilityService() {
         unregisterAccessibilityShortcutCallback()
         isCapturing.set(false)
         mainHandler.removeCallbacksAndMessages(null)
-        activeCapsuleJob?.cancel()
-        activeCapsuleJob = null
-        serviceScope.cancel()
         if (instance === this) {
             instance = null
         }
@@ -118,9 +97,6 @@ class SafeShotAccessibilityService : AccessibilityService() {
         }
         _isRunning.value = false
         mainHandler.removeCallbacksAndMessages(null)
-        activeCapsuleJob?.cancel()
-        activeCapsuleJob = null
-        serviceScope.cancel()
         super.onDestroy()
     }
 
@@ -282,75 +258,7 @@ class SafeShotAccessibilityService : AccessibilityService() {
         result: CaptureResult,
         onCaptureFinished: (() -> Unit)? = null
     ) {
-        activeCapsuleJob?.cancel()
-        activeCapsuleJob = null
         CaptureSessionStore.update(result, applicationContext)
-
-        if (result.bitmap != null &&
-            result.error == null &&
-            result.source != CaptureSource.ANIMATION_SANDBOX &&
-            CaptureSettingsStore.getLiveCapsuleModeEnabled(this) &&
-            LiveCaptureCapsuleManager.hasPostNotificationsPermission(this)
-        ) {
-            val capturedBitmap = result.bitmap
-            onCaptureFinished?.invoke()
-            activeCapsuleJob = serviceScope.launch {
-                var exportedFilePath: String? = null
-                try {
-                    val detected = withContext(Dispatchers.Default) {
-                        runCatching {
-                            withTimeoutOrNull(3000L) {
-                                PrivacyDetectorRegistry.activeDetector?.detect(capturedBitmap)
-                            }
-                        }.getOrNull().orEmpty()
-                    }
-                    coroutineContext.ensureActive()
-
-                    val shouldCropStatusBar = CaptureSettingsStore.getAutoCropStatusBar(this@SafeShotAccessibilityService) &&
-                        result.source != CaptureSource.SYSTEM_SHARE &&
-                        result.statusBarHeightPx > 0
-                    val doc = EditorDocument(
-                        cropStatusBar = shouldCropStatusBar,
-                        items = detected
-                    )
-                    CaptureSessionStore.update(result.copy(initialDocument = doc), applicationContext)
-
-                    val exportStyle = CaptureSettingsStore.getRedactionExportStyle(this@SafeShotAccessibilityService)
-                    val isDarkTheme = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-                    val exported = MediaStoreSafeExporter(applicationContext).exportToCacheForShare(
-                        original = capturedBitmap,
-                        document = doc,
-                        statusBarHeightPx = result.statusBarHeightPx,
-                        exportStyle = exportStyle,
-                        isDarkTheme = isDarkTheme
-                    ).getOrNull()
-                    exportedFilePath = exported?.file?.absolutePath
-
-                    coroutineContext.ensureActive()
-
-                    val shown = if (exported != null) {
-                        LiveCaptureCapsuleManager.showCountdownCapsule(
-                            context = applicationContext,
-                            shareFilePath = exported.file.absolutePath,
-                            shareUri = exported.uri,
-                            maskedCount = detected.count { it.isEnabled }
-                        )
-                    } else {
-                        false
-                    }
-
-                    if (!shown) {
-                        MediaStoreSafeExporter.deleteShareCacheFileByPath(exportedFilePath)
-                        launchTargetActivity(result, onCaptureFinished = null)
-                    }
-                } catch (ce: CancellationException) {
-                    MediaStoreSafeExporter.deleteShareCacheFileByPath(exportedFilePath)
-                    throw ce
-                }
-            }
-            return
-        }
-
         launchTargetActivity(result, onCaptureFinished)
     }
 
