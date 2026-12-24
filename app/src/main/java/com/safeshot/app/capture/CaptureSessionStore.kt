@@ -22,7 +22,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -37,6 +36,8 @@ object CaptureSessionStore {
     private const val SESSION_CACHE_DIR = "session_cache"
     private const val CAPTURE_FILE_NAME = "latest_capture.png"
     private const val META_FILE_NAME = "latest_meta.json"
+    private const val MAX_META_FILE_BYTES = 2L * 1024L * 1024L
+    private const val MAX_DECODE_PIXELS = 33_554_432L
 
     private val _latestResult = MutableStateFlow<CaptureResult?>(null)
     val latestResult: StateFlow<CaptureResult?> = _latestResult.asStateFlow()
@@ -49,17 +50,23 @@ object CaptureSessionStore {
     @JvmOverloads
     fun update(result: CaptureResult, context: Context? = null) {
         _latestResult.value = result
-        if (context == null) return
-
-        val appContext = context.applicationContext
-        val bitmap = result.bitmap
-        if (bitmap == null || result.error != null || bitmap.isRecycled) {
-            return
-        }
-
         val generation = writeGeneration.incrementAndGet()
+        val appContext = context?.applicationContext
+
         synchronized(diskLock) {
             pendingWriteJob?.cancel()
+            pendingWriteJob = null
+
+            if (appContext == null) {
+                return
+            }
+
+            val bitmap = result.bitmap
+            if (bitmap == null || result.error != null || bitmap.isRecycled) {
+                deleteSessionCacheFilesLocked(appContext)
+                return
+            }
+
             pendingWriteJob = ioScope.launch {
                 persistCaptureToDisk(
                     context = appContext,
@@ -92,18 +99,41 @@ object CaptureSessionStore {
             }
 
             try {
+                val metaLength = metaFile.length()
+                if (metaLength <= 0L || metaLength > MAX_META_FILE_BYTES) {
+                    return@synchronized null
+                }
+
                 val metaJson = metaFile.readText(Charsets.UTF_8)
-                val restoredMeta = parseMetadata(metaJson) ?: return@synchronized null
+                val parsed = parseMetadata(metaJson) ?: return@synchronized null
+
+                val boundsOpts = BitmapFactory.Options().apply {
+                    inJustDecodeBounds = true
+                }
+                BitmapFactory.decodeFile(captureFile.absolutePath, boundsOpts)
+                val outW = boundsOpts.outWidth
+                val outH = boundsOpts.outHeight
+                if (outW <= 0 || outH <= 0 || outW.toLong() * outH.toLong() > MAX_DECODE_PIXELS) {
+                    return@synchronized null
+                }
+                if (parsed.imageWidth > 0 && parsed.imageHeight > 0 &&
+                    (parsed.imageWidth != outW || parsed.imageHeight != outH)
+                ) {
+                    return@synchronized null
+                }
+
                 val decodedBitmap = BitmapFactory.decodeFile(captureFile.absolutePath)
                     ?: return@synchronized null
                 if (decodedBitmap.isRecycled) {
                     return@synchronized null
                 }
 
-                val restored = restoredMeta.copy(bitmap = decodedBitmap)
+                val restored = parsed.result.copy(bitmap = decodedBitmap)
                 _latestResult.value = restored
                 restored
-            } catch (_: Exception) {
+            } catch (_: OutOfMemoryError) {
+                null
+            } catch (_: Throwable) {
                 null
             }
         }
@@ -123,18 +153,24 @@ object CaptureSessionStore {
     @JvmOverloads
     fun clear(context: Context? = null) {
         _latestResult.value = null
-        val appContext = context?.applicationContext ?: return
+        val appContext = context?.applicationContext
         synchronized(diskLock) {
             writeGeneration.incrementAndGet()
             pendingWriteJob?.cancel()
             pendingWriteJob = null
-            val dir = sessionCacheDir(appContext)
-            File(dir, CAPTURE_FILE_NAME).delete()
-            File(dir, META_FILE_NAME).delete()
-            dir.listFiles()?.forEach { file ->
-                if (file.name.endsWith(".tmp") || file.name.contains(".tmp.")) {
-                    file.delete()
-                }
+            if (appContext != null) {
+                deleteSessionCacheFilesLocked(appContext)
+            }
+        }
+    }
+
+    private fun deleteSessionCacheFilesLocked(context: Context) {
+        val dir = sessionCacheDir(context)
+        File(dir, CAPTURE_FILE_NAME).delete()
+        File(dir, META_FILE_NAME).delete()
+        dir.listFiles()?.forEach { file ->
+            if (file.name.endsWith(".tmp") || file.name.contains(".tmp.")) {
+                file.delete()
             }
         }
     }
@@ -152,24 +188,26 @@ object CaptureSessionStore {
             if (!dir.exists() && !dir.mkdirs()) {
                 return
             }
+            if (bitmap.isRecycled) return
 
-            val metaBytes = serializeMetadata(result).toByteArray(Charsets.UTF_8)
-            val pngBytes = ByteArrayOutputStream().use { out ->
+            val width = bitmap.width
+            val height = bitmap.height
+            val metaBytes = serializeMetadata(result, width, height).toByteArray(Charsets.UTF_8)
+
+            FileOutputStream(captureTmp).use { fos ->
                 if (bitmap.isRecycled) return
-                val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
                 if (!ok) throw IOException("Failed to compress capture bitmap to PNG")
-                out.toByteArray()
+                fos.flush()
+                fos.fd.sync()
             }
 
             coroutineContext.ensureActive()
             if (writeGeneration.get() != generation) return
 
-            FileOutputStream(captureTmp).use { fos ->
-                fos.write(pngBytes)
-                fos.fd.sync()
-            }
             FileOutputStream(metaTmp).use { fos ->
                 fos.write(metaBytes)
+                fos.flush()
                 fos.fd.sync()
             }
 
@@ -182,8 +220,18 @@ object CaptureSessionStore {
                 }
                 val captureTarget = File(dir, CAPTURE_FILE_NAME)
                 val metaTarget = File(dir, META_FILE_NAME)
+                // Delete old metadata first so an interrupted write fails closed instead of
+                // pairing a new screenshot with stale redaction coordinates.
+                if (metaTarget.exists()) {
+                    metaTarget.delete()
+                }
                 atomicReplace(captureTmp, captureTarget)
-                atomicReplace(metaTmp, metaTarget)
+                try {
+                    atomicReplace(metaTmp, metaTarget)
+                } catch (t: Throwable) {
+                    captureTarget.delete()
+                    throw t
+                }
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -211,13 +259,19 @@ object CaptureSessionStore {
         return File(context.cacheDir, SESSION_CACHE_DIR)
     }
 
-    private fun serializeMetadata(result: CaptureResult): String {
+    private fun serializeMetadata(
+        result: CaptureResult,
+        imageWidth: Int,
+        imageHeight: Int
+    ): String {
         val root = JSONObject().apply {
             put("source", result.source.name)
             put("capturedAtMillis", result.capturedAtMillis)
             put("elapsedMs", result.elapsedMs)
             put("appliedDelayMs", result.appliedDelayMs)
             put("statusBarHeightPx", result.statusBarHeightPx)
+            put("imageWidth", imageWidth)
+            put("imageHeight", imageHeight)
             if (result.warningMessage != null) {
                 put("warningMessage", result.warningMessage)
             }
@@ -252,7 +306,13 @@ object CaptureSessionStore {
         }
     }
 
-    private fun parseMetadata(rawJson: String): CaptureResult? {
+    private data class ParsedMetadata(
+        val result: CaptureResult,
+        val imageWidth: Int,
+        val imageHeight: Int
+    )
+
+    private fun parseMetadata(rawJson: String): ParsedMetadata? {
         val root = JSONObject(rawJson)
         val sourceName = root.getString("source")
         val source = CaptureSource.valueOf(sourceName)
@@ -260,6 +320,8 @@ object CaptureSessionStore {
         val elapsedMs = root.getLong("elapsedMs")
         val appliedDelayMs = root.getLong("appliedDelayMs")
         val statusBarHeightPx = root.getInt("statusBarHeightPx")
+        val imageWidth = root.optInt("imageWidth", -1)
+        val imageHeight = root.optInt("imageHeight", -1)
         val warningMessage = if (root.has("warningMessage") && !root.isNull("warningMessage")) {
             root.getString("warningMessage")
         } else {
@@ -270,16 +332,20 @@ object CaptureSessionStore {
         } else {
             null
         }
-        return CaptureResult(
-            bitmap = null,
-            source = source,
-            capturedAtMillis = capturedAtMillis,
-            elapsedMs = elapsedMs,
-            appliedDelayMs = appliedDelayMs,
-            statusBarHeightPx = statusBarHeightPx,
-            error = null,
-            warningMessage = warningMessage,
-            initialDocument = initialDocument
+        return ParsedMetadata(
+            result = CaptureResult(
+                bitmap = null,
+                source = source,
+                capturedAtMillis = capturedAtMillis,
+                elapsedMs = elapsedMs,
+                appliedDelayMs = appliedDelayMs,
+                statusBarHeightPx = statusBarHeightPx,
+                error = null,
+                warningMessage = warningMessage,
+                initialDocument = initialDocument
+            ),
+            imageWidth = imageWidth,
+            imageHeight = imageHeight
         )
     }
 

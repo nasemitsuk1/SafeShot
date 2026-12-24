@@ -12,6 +12,7 @@ import androidx.core.content.FileProvider
 import com.safeshot.app.animation.RedactionExportStyle
 import com.safeshot.app.editor.RedactionPreviewRenderer
 import com.safeshot.app.model.EditorDocument
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -20,6 +21,7 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Offline Android 10+ (API 30+) Scoped Storage exporter.
@@ -101,9 +103,14 @@ class MediaStoreSafeExporter(
         exportStyle: RedactionExportStyle,
         isDarkTheme: Boolean
     ): Result<ShareCacheExportResult> = withContext(Dispatchers.IO) {
+        if (original.isRecycled) {
+            return@withContext Result.failure(IllegalArgumentException("Original bitmap is recycled"))
+        }
+
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val seq = shareFileCounter.incrementAndGet()
         val shareDir = File(context.cacheDir, SHARE_CACHE_DIR)
-        val outFile = File(shareDir, "SafeShot_share_$timestamp.png")
+        val outFile = File(shareDir, "SafeShot_share_${timestamp}_${seq}.png")
 
         var redactedBitmap: Bitmap? = null
         try {
@@ -130,6 +137,11 @@ class MediaStoreSafeExporter(
             val authority = "${context.packageName}.fileprovider"
             val uri = FileProvider.getUriForFile(context, authority, outFile)
             Result.success(ShareCacheExportResult(uri = uri, file = outFile))
+        } catch (ce: CancellationException) {
+            if (outFile.exists()) {
+                outFile.delete()
+            }
+            throw ce
         } catch (t: Throwable) {
             if (outFile.exists()) {
                 outFile.delete()
@@ -182,6 +194,7 @@ class MediaStoreSafeExporter(
     companion object {
         private const val SHARE_CACHE_DIR = "shared_exports"
         private const val DEFAULT_SHARE_CACHE_MAX_AGE_MS = 10 * 60 * 1000L
+        private val shareFileCounter = AtomicLong(0L)
 
         /**
          * Builds a Samsung One UI-friendly Sharesheet Intent.
