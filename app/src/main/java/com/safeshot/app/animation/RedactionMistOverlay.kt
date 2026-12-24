@@ -581,14 +581,14 @@ void main() {
 
         /**
          * Per-box authentic LumaVeil OpenGL ES 3.0 fragment shader:
-         * - Phase 1 (mode == 0): Faithful 1:1 port of LumaVeil Phase 1 — 3-wave choreographed
-         *   sweep (143.9° / 225° / 45°) with rich cloud folds + 18° rotated honeycomb SDF dot
-         *   lattice gated by the wave crest + unmistakable pastel RGB prism shift + organic entry.
+         * - Phase 1 (mode == 0): 3-wave top-to-bottom vertical sweep with soft cloud folds +
+         *   0° strictly horizontal-aligned dot lattice (eliminates tilted-bar illusion on thin
+         *   horizontal redactions) + vertical pastel RGB prism shift + organic entry.
          * - Phase 2 Apparition (mode == 1): Full 4-effect Apparition on `u_photoTexture`:
          *   1) Center-outward radial dome (65%) + real blurred screenshot luma contour (35%),
          *   2) Real UV water-ripple refraction (`u_lumaWarp = 8.5` scaled to display density),
          *   3) Gamma-2.2 Linear Color Dodge flash-exposure bloom (`u_dodgeBurn = 0.94`),
-         *   4) 3D-wave pure-white honeycomb particle pockets lingering & dissolving off text.
+         *   4) 3D-wave pure-white aligned particle pockets lingering & dissolving off text.
          */
         private const val REDACTION_BOX_FRAG = """#version 300 es
 precision highp float;
@@ -654,7 +654,7 @@ float sampleBlurredPhotoLuma(vec2 photoUv, vec2 texelStep) {
   return clamp(dot(avg, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
 }
 
-// Single wave evaluation matching LumaVeil Phase 1 geometry & edge-hug
+// Single top-to-bottom vertical wave evaluation (no diagonal bias on horizontal bars)
 float evalSingleWave(
   vec2 q,
   float dNorm,
@@ -664,25 +664,25 @@ float evalSingleWave(
   float delaySec,
   vec2 phaseSalt
 ) {
-  const float CYCLE_SEC = 3.9;
-  const float WAVE_DUR = 2.15;
-  const float MODE_PHASE = 1.2987;
+  const float CYCLE_SEC = 3.6;
+  const float WAVE_DUR = 2.05;
+  const float MODE_PHASE = 1.25;
 
   float localT = mod(timeSec + seed * 1.37 + delaySec, CYCLE_SEC);
   if (localT > WAVE_DUR) return 0.0;
 
-  float fadeIn = smoothstep(0.0, 0.34, localT);
-  float fadeOut = 1.0 - smoothstep(1.38, WAVE_DUR, localT);
+  float fadeIn = smoothstep(0.0, 0.30, localT);
+  float fadeOut = 1.0 - smoothstep(1.32, WAVE_DUR, localT);
   float env = fadeIn * fadeOut;
   if (env <= 0.002) return 0.0;
 
-  float driftT = timeSec * 1.55;
-  vec2 wPos = q * 1.22 + vec2(driftT * 0.52, -driftT * 0.42) + phaseSalt + vec2(seed);
+  float driftT = timeSec * 1.35;
+  vec2 wPos = vec2(q.x * 0.65, q.y * 1.15 - driftT * 0.55) + phaseSalt + vec2(seed);
   vec2 warp = vec2(
     veilFbm(wPos + vec2(1.7, 3.1)),
     veilFbm(wPos + vec2(8.3, 4.9))
   ) - 0.5;
-  vec2 qEval = q + warp * 0.44;
+  vec2 qEval = vec2(q.x, q.y + warp.y * 0.24);
 
   float dIn = max(0.0, -dNorm);
   float invEdgeW = 5.8;
@@ -692,44 +692,31 @@ float evalSingleWave(
   float edgeField = ef + 0.55 * ex * ey;
 
   float uProj = dot(qEval, dir);
-  float phiSec = (1.55 + MODE_PHASE * uProj) - edgeField * 0.40;
+  float phiSec = (1.55 + MODE_PHASE * uProj) - edgeField * 0.36;
 
-  float sweepPos = mix(-0.18, 3.28, localT / WAVE_DUR);
-  float lateral = ((sweepPos - phiSec) / MODE_PHASE) + (warp.x - warp.y * 0.62) * 0.46;
+  float sweepPos = mix(-0.15, 3.25, localT / WAVE_DUR);
+  float lateral = ((sweepPos - phiSec) / MODE_PHASE) + warp.y * 0.22;
   float latSq = lateral * lateral;
 
-  float coreCloud = exp(-latSq * 3.5);
-  float wideFold = exp(-latSq * 1.05) * 0.30;
+  float coreCloud = exp(-latSq * 3.8);
+  float wideFold = exp(-latSq * 1.15) * 0.30;
   float band = clamp(coreCloud * 0.94 + wideFold, 0.0, 1.0);
-  float cornerHug = smoothstep(-0.34, 0.02, dNorm) * 0.32 * smoothstep(0.08, 0.65, band);
+  float cornerHug = smoothstep(-0.34, 0.02, dNorm) * 0.28 * smoothstep(0.08, 0.65, band);
   return clamp(band * 0.92 + cornerHug, 0.0, 1.0) * env;
 }
 
 float evalBoxVeilShade(vec2 q, float dNorm, float timeSec, float seed) {
-  float w0 = evalSingleWave(q, dNorm, timeSec, seed, vec2(-0.8080,  0.5892), 0.0, vec2(0.0, 0.0));
-  float w1 = evalSingleWave(q, dNorm, timeSec, seed, vec2( 0.7071,  0.7071), 1.3, vec2(3.7, 5.3));
-  float w2 = evalSingleWave(q, dNorm, timeSec, seed, vec2( 0.7071,  0.7071), 2.6, vec2(7.4, 10.6));
+  float w0 = evalSingleWave(q, dNorm, timeSec, seed, vec2(0.0, 1.0), 0.0, vec2(0.0, 0.0));
+  float w1 = evalSingleWave(q, dNorm, timeSec, seed, vec2(0.0, 1.0), 1.2, vec2(3.7, 5.3));
+  float w2 = evalSingleWave(q, dNorm, timeSec, seed, vec2(0.0, 1.0), 2.4, vec2(7.4, 10.6));
   return clamp(max(w0, max(w1, w2)) * 0.85 + (w0 + w1 + w2) * 0.25, 0.0, 1.0);
 }
 
-// Strict monotonic smoothstep (never edge0 > edge1) for 18° rotated honeycomb SDF lattice
+// Strict 0° orthogonal aligned SDF dot lattice (zero rotation / zero diagonal slant)
 float honeycombDotCov(vec2 pPx, float spacing, float dotRadius) {
-  const mat2 unrot = mat2(0.9511, 0.3090, -0.3090, 0.9511);
-  vec2 pu = unrot * pPx;
-
   float invSp = 1.0 / spacing;
-  float rowF = floor(pu.y * invSp + 0.5);
-  float minDist = 999.0;
-
-  for (int dr = -1; dr <= 1; dr++) {
-    float row = rowF + float(dr);
-    float isEven = 1.0 - fract(row * 0.5) * 2.0;
-    float xOff = isEven * spacing * 0.5;
-    float col = floor((pu.x - xOff) * invSp + 0.5);
-    vec2 cellCenter = vec2(col * spacing + xOff, row * spacing);
-    minDist = min(minDist, length(pu - cellCenter));
-  }
-
+  vec2 cell = floor(pPx * invSp + 0.5) * spacing;
+  float minDist = length(pPx - cell);
   float innerR = dotRadius * 0.42;
   return 1.0 - smoothstep(innerR, dotRadius + 0.9, minDist);
 }
@@ -775,7 +762,7 @@ void main() {
 
   if (!isPhase2) {
     // =========================================================================
-    // PHASE 1: Authentic LumaVeil 3-wave sweep + 18° honeycomb + RGB prism shift
+    // PHASE 1: Top-to-bottom vertical waves + 0° aligned dots + vertical prism
     // (Also smoothly condenses from center on re-enable / manual draw)
     // =========================================================================
     float rCenter = length(q * vec2(0.95, 1.0));
@@ -784,14 +771,10 @@ void main() {
 
     float veilShade = evalBoxVeilShade(q, dNorm, t, seed);
 
-    // Subtle organic wave warp on the honeycomb lattice matching full-screen LumaVeil
-    vec2 latticeWarp = vec2(
-      sin(q.y * 3.2 + t * 2.0 + seed),
-      cos(q.x * 3.2 - t * 1.7 + seed)
-    ) * 1.6;
-    vec2 pDot = fragPx + latticeWarp;
+    // Keep dot centers strictly locked to the 0° horizontal grid (no slant distortion)
+    vec2 pDot = fragPx;
 
-    vec2 rgbShift = vec2(-0.105, 0.994) * (spacing * 0.24);
+    vec2 rgbShift = vec2(0.0, spacing * 0.22);
     float matte = smoothstep(0.10, 0.84, veilShade * 1.55);
 
     vec3 pWeights = vec3(

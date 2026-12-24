@@ -33,8 +33,8 @@ import kotlin.random.Random
  * Renders an irreversible flattened redaction Bitmap using exact original pixel coordinates.
  * - MATCH_LUMAVEIL (default): destroys original pixels with a 100% opaque base layer first,
  *   then renders the EXACT live LumaVeil Phase 1 GLES30 shader offscreen at
- *   `RedactionMistSnapshotState.lastTimeSec` so saved & shared PNGs freeze the exact wave,
- *   18° honeycomb SDF lattice, and pastel RGB prism shift visible at the moment of export.
+ *   `RedactionMistSnapshotState.lastTimeSec` so saved & shared PNGs freeze the exact vertical
+ *   wave, 0° aligned dot lattice, and pastel RGB prism shift visible at the moment of export.
  *   Falls back gracefully to `drawStaticMistBox` if offscreen GLES30 is unavailable.
  * - CLASSIC_BLACK: sharp-corner pure #000000 irreversible FBI-style bar.
  */
@@ -481,7 +481,7 @@ object RedactionPreviewRenderer {
 
         val waveGrad = if (isDarkTheme) {
             LinearGradient(
-                rect.left, rect.top, rect.right, rect.bottom,
+                rect.left, rect.top, rect.left, rect.bottom,
                 intArrayOf(
                     0xFF181C24.toInt(),
                     0xFF28303E.toInt(),
@@ -494,7 +494,7 @@ object RedactionPreviewRenderer {
             )
         } else {
             LinearGradient(
-                rect.left, rect.top, rect.right, rect.bottom,
+                rect.left, rect.top, rect.left, rect.bottom,
                 intArrayOf(
                     0xFFEDF1F7.toInt(),
                     0xFFD5DDE8.toInt(),
@@ -541,31 +541,17 @@ object RedactionPreviewRenderer {
         }
         canvas.drawRect(rect, puff2Paint)
 
-        // Fast CPU 18° rotated honeycomb lattice matching V2 RedactionMistOverlay (zero GPU stall)
+        // Fast CPU 0° strictly horizontal-aligned dot lattice matching RedactionMistOverlay
         val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         val step = (5.4f * density).coerceIn(5.5f, 20f)
-        val rowStep = step * 0.8660254f
         val dotR = (step * 0.23f).coerceAtLeast(1.1f)
-        val cosA = 0.9510565f // cos(18°)
-        val sinA = 0.3090170f // sin(18°)
-        val cx = rect.centerX()
-        val cy = rect.centerY()
-        val diag = kotlin.math.hypot(w.toDouble(), h.toDouble()).toFloat() * 0.55f
-        val cols = (diag / step).toInt() + 1
-        val rows = (diag / rowStep).toInt() + 1
+        val startX = floor(rect.left / step) * step
+        val startY = floor(rect.top / step) * step
 
-        for (ry in -rows..rows) {
-            val rowOffset = if ((ry and 1) != 0) step * 0.5f else 0f
-            val ly = ry * rowStep
-            for (rx in -cols..cols) {
-                val lx = rx * step + rowOffset
-                val px = cx + lx * cosA - ly * sinA
-                val py = cy + lx * sinA + ly * cosA
-                if (px < rect.left - dotR || px > rect.right + dotR ||
-                    py < rect.top - dotR || py > rect.bottom + dotR
-                ) continue
-
-                val wave = 0.5f + 0.5f * kotlin.math.sin(((px - rect.left) * 0.022f + (py - rect.top) * 0.032f + seed).toDouble()).toFloat()
+        var py = startY
+        while (py <= rect.bottom + dotR) {
+            if (py >= rect.top - dotR) {
+                val wave = 0.5f + 0.5f * kotlin.math.sin(((py - rect.top) * 0.055f + seed).toDouble()).toFloat()
                 val alpha = if (isDarkTheme) {
                     (28 + (wave * 78f).toInt()).coerceIn(22, 118)
                 } else {
@@ -576,8 +562,16 @@ object RedactionPreviewRenderer {
                 } else {
                     Color.argb(alpha, 255, 255, 255)
                 }
-                canvas.drawCircle(px, py, dotR * (0.78f + 0.30f * wave), dotPaint)
+                val r = dotR * (0.78f + 0.30f * wave)
+                var px = startX
+                while (px <= rect.right + dotR) {
+                    if (px >= rect.left - dotR) {
+                        canvas.drawCircle(px, py, r, dotPaint)
+                    }
+                    px += step
+                }
             }
+            py += step
         }
 
         canvas.restoreToCount(saveCount)
@@ -674,25 +668,25 @@ float evalSingleWave(
   float delaySec,
   vec2 phaseSalt
 ) {
-  const float CYCLE_SEC = 3.9;
-  const float WAVE_DUR = 2.15;
-  const float MODE_PHASE = 1.2987;
+  const float CYCLE_SEC = 3.6;
+  const float WAVE_DUR = 2.05;
+  const float MODE_PHASE = 1.25;
 
   float localT = mod(timeSec + seed * 1.37 + delaySec, CYCLE_SEC);
   if (localT > WAVE_DUR) return 0.0;
 
-  float fadeIn = smoothstep(0.0, 0.34, localT);
-  float fadeOut = 1.0 - smoothstep(1.38, WAVE_DUR, localT);
+  float fadeIn = smoothstep(0.0, 0.30, localT);
+  float fadeOut = 1.0 - smoothstep(1.32, WAVE_DUR, localT);
   float env = fadeIn * fadeOut;
   if (env <= 0.002) return 0.0;
 
-  float driftT = timeSec * 1.55;
-  vec2 wPos = q * 1.22 + vec2(driftT * 0.52, -driftT * 0.42) + phaseSalt + vec2(seed);
+  float driftT = timeSec * 1.35;
+  vec2 wPos = vec2(q.x * 0.65, q.y * 1.15 - driftT * 0.55) + phaseSalt + vec2(seed);
   vec2 warp = vec2(
     veilFbm(wPos + vec2(1.7, 3.1)),
     veilFbm(wPos + vec2(8.3, 4.9))
   ) - 0.5;
-  vec2 qEval = q + warp * 0.44;
+  vec2 qEval = vec2(q.x, q.y + warp.y * 0.24);
 
   float dIn = max(0.0, -dNorm);
   float invEdgeW = 5.8;
@@ -702,43 +696,31 @@ float evalSingleWave(
   float edgeField = ef + 0.55 * ex * ey;
 
   float uProj = dot(qEval, dir);
-  float phiSec = (1.55 + MODE_PHASE * uProj) - edgeField * 0.40;
+  float phiSec = (1.55 + MODE_PHASE * uProj) - edgeField * 0.36;
 
-  float sweepPos = mix(-0.18, 3.28, localT / WAVE_DUR);
-  float lateral = ((sweepPos - phiSec) / MODE_PHASE) + (warp.x - warp.y * 0.62) * 0.46;
+  float sweepPos = mix(-0.15, 3.25, localT / WAVE_DUR);
+  float lateral = ((sweepPos - phiSec) / MODE_PHASE) + warp.y * 0.22;
   float latSq = lateral * lateral;
 
-  float coreCloud = exp(-latSq * 3.5);
-  float wideFold = exp(-latSq * 1.05) * 0.30;
+  float coreCloud = exp(-latSq * 3.8);
+  float wideFold = exp(-latSq * 1.15) * 0.30;
   float band = clamp(coreCloud * 0.94 + wideFold, 0.0, 1.0);
-  float cornerHug = smoothstep(-0.34, 0.02, dNorm) * 0.32 * smoothstep(0.08, 0.65, band);
+  float cornerHug = smoothstep(-0.34, 0.02, dNorm) * 0.28 * smoothstep(0.08, 0.65, band);
   return clamp(band * 0.92 + cornerHug, 0.0, 1.0) * env;
 }
 
 float evalBoxVeilShade(vec2 q, float dNorm, float timeSec, float seed) {
-  float w0 = evalSingleWave(q, dNorm, timeSec, seed, vec2(-0.8080,  0.5892), 0.0, vec2(0.0, 0.0));
-  float w1 = evalSingleWave(q, dNorm, timeSec, seed, vec2( 0.7071,  0.7071), 1.3, vec2(3.7, 5.3));
-  float w2 = evalSingleWave(q, dNorm, timeSec, seed, vec2( 0.7071,  0.7071), 2.6, vec2(7.4, 10.6));
+  float w0 = evalSingleWave(q, dNorm, timeSec, seed, vec2(0.0, 1.0), 0.0, vec2(0.0, 0.0));
+  float w1 = evalSingleWave(q, dNorm, timeSec, seed, vec2(0.0, 1.0), 1.2, vec2(3.7, 5.3));
+  float w2 = evalSingleWave(q, dNorm, timeSec, seed, vec2(0.0, 1.0), 2.4, vec2(7.4, 10.6));
   return clamp(max(w0, max(w1, w2)) * 0.85 + (w0 + w1 + w2) * 0.25, 0.0, 1.0);
 }
 
+// Strict 0° orthogonal aligned SDF dot lattice (zero rotation / zero diagonal slant)
 float honeycombDotCov(vec2 pPx, float spacing, float dotRadius, float aaPx) {
-  const mat2 unrot = mat2(0.9511, 0.3090, -0.3090, 0.9511);
-  vec2 pu = unrot * pPx;
-
   float invSp = 1.0 / spacing;
-  float rowF = floor(pu.y * invSp + 0.5);
-  float minDist = 999.0;
-
-  for (int dr = -1; dr <= 1; dr++) {
-    float row = rowF + float(dr);
-    float isEven = 1.0 - fract(row * 0.5) * 2.0;
-    float xOff = isEven * spacing * 0.5;
-    float col = floor((pu.x - xOff) * invSp + 0.5);
-    vec2 cellCenter = vec2(col * spacing + xOff, row * spacing);
-    minDist = min(minDist, length(pu - cellCenter));
-  }
-
+  vec2 cell = floor(pPx * invSp + 0.5) * spacing;
+  float minDist = length(pPx - cell);
   float innerR = dotRadius * 0.42;
   return 1.0 - smoothstep(innerR, dotRadius + aaPx, minDist);
 }
@@ -772,13 +754,10 @@ void main() {
 
   float veilShade = evalBoxVeilShade(q, dNorm, t, seed);
 
-  vec2 latticeWarp = vec2(
-    sin(q.y * 3.2 + t * 2.0 + seed),
-    cos(q.x * 3.2 - t * 1.7 + seed)
-  ) * (1.6 * pxScale);
-  vec2 pDot = worldPx + latticeWarp;
+  // Keep dot centers strictly locked to the 0° horizontal grid (no slant distortion)
+  vec2 pDot = worldPx;
 
-  vec2 rgbShift = vec2(-0.105, 0.994) * (spacing * 0.24);
+  vec2 rgbShift = vec2(0.0, spacing * 0.22);
   float matte = smoothstep(0.10, 0.84, veilShade * 1.55);
 
   vec3 pWeights = vec3(
