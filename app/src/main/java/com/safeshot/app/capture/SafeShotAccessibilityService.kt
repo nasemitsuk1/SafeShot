@@ -18,6 +18,8 @@ import android.view.Display
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import com.safeshot.app.capture.longshot.LongCaptureSessionCoordinator
+import com.safeshot.app.capture.longshot.LongCaptureStartRequest
 import com.safeshot.app.detection.PrivacyDetectorRegistry
 import com.safeshot.app.model.CaptureError
 import com.safeshot.app.model.CaptureResult
@@ -27,7 +29,9 @@ import com.safeshot.app.ui.EditorActivity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 
 class SafeShotAccessibilityService : AccessibilityService() {
 
@@ -35,11 +39,22 @@ class SafeShotAccessibilityService : AccessibilityService() {
     private val isCapturing = AtomicBoolean(false)
     private var lastCaptureTimestamp = 0L
     private var accessibilityButtonCallback: AccessibilityButtonController.AccessibilityButtonCallback? = null
+    private var longCaptureCoordinator: LongCaptureSessionCoordinator? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         isCapturing.set(false)
         PrivacyDetectorRegistry.configure(applicationContext)
+        longCaptureCoordinator?.cancelAll()
+        longCaptureCoordinator = LongCaptureSessionCoordinator(
+            service = this,
+            captureFrameBitmap = { captureSingleFrameForLongShot() },
+            getRemainingCooldownMs = {
+                val sinceLast = SystemClock.elapsedRealtime() - lastCaptureTimestamp
+                (MIN_CAPTURE_INTERVAL_MS - sinceLast).coerceAtLeast(0L)
+            },
+            onLaunchEditor = { launchEditorDirectly() }
+        )
         instance = this
         _isRunning.value = true
         PrivacyDetectorRegistry.ensureInitialized(applicationContext)
@@ -71,7 +86,16 @@ class SafeShotAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // On-demand screenshot capture only; no background event inspection.
+        val coordinator = longCaptureCoordinator ?: return
+        if (!coordinator.isRunning || event == null) return
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                coordinator.onWindowStateChanged(event.packageName?.toString())
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                coordinator.onWindowContentChanged()
+            }
+        }
     }
 
     override fun onInterrupt() {
@@ -80,6 +104,8 @@ class SafeShotAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         unregisterAccessibilityShortcutCallback()
+        longCaptureCoordinator?.cancelAll()
+        longCaptureCoordinator = null
         isCapturing.set(false)
         mainHandler.removeCallbacksAndMessages(null)
         if (instance === this) {
@@ -91,6 +117,8 @@ class SafeShotAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         unregisterAccessibilityShortcutCallback()
+        longCaptureCoordinator?.cancelAll()
+        longCaptureCoordinator = null
         isCapturing.set(false)
         if (instance === this) {
             instance = null
@@ -100,11 +128,19 @@ class SafeShotAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    fun startLongCaptureFromEditor(request: LongCaptureStartRequest): Boolean {
+        val coordinator = longCaptureCoordinator ?: return false
+        if (coordinator.isRunning || isCapturing.get()) return false
+        coordinator.startFromEditor(request)
+        return true
+    }
+
     fun requestCapture(
         source: CaptureSource,
         delayMs: Long,
         onCaptureFinished: (() -> Unit)? = null
     ) {
+        longCaptureCoordinator?.cancelAll()
         if (!isCapturing.compareAndSet(false, true)) {
             onCaptureFinished?.invoke()
             return
@@ -266,7 +302,7 @@ class SafeShotAccessibilityService : AccessibilityService() {
         result: CaptureResult,
         onCaptureFinished: (() -> Unit)?
     ) {
-        val target = if (result.bitmap != null && result.error == null) EditorActivity::class.java else CaptureDebugActivity::class.java
+        val target = if (result.hasValidImage && result.error == null) EditorActivity::class.java else CaptureDebugActivity::class.java
         val intent = Intent(this, target).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -277,6 +313,61 @@ class SafeShotAccessibilityService : AccessibilityService() {
         val options = ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle()
         startActivity(intent, options)
         onCaptureFinished?.invoke()
+    }
+
+    private fun launchEditorDirectly() {
+        val intent = Intent(this, EditorActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION
+            )
+        }
+        val options = ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle()
+        startActivity(intent, options)
+    }
+
+    private suspend fun captureSingleFrameForLongShot(): Bitmap? {
+        val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (keyguard?.isKeyguardLocked == true || powerManager?.isInteractive == false) {
+            return null
+        }
+
+        lastCaptureTimestamp = SystemClock.elapsedRealtime()
+        return suspendCancellableCoroutine { cont ->
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            val buffer = screenshot.hardwareBuffer
+                            val colorSpace = screenshot.colorSpace
+                            val softwareBitmap: Bitmap? = try {
+                                val wrapped = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
+                                wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                            } catch (_: Throwable) {
+                                null
+                            } finally {
+                                buffer.close()
+                            }
+                            if (cont.isActive) {
+                                cont.resume(softwareBitmap?.takeUnless { isLikelyPureBlackFrame(it) })
+                            } else if (softwareBitmap != null && !softwareBitmap.isRecycled) {
+                                softwareBitmap.recycle()
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            if (cont.isActive) cont.resume(null)
+                        }
+                    }
+                )
+            } catch (_: Throwable) {
+                if (cont.isActive) cont.resume(null)
+            }
+        }
     }
 
     private fun queryStatusBarHeightPx(): Int {
