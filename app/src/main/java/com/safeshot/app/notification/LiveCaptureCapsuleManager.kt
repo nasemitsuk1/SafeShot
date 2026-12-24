@@ -96,18 +96,19 @@ object LiveCaptureCapsuleManager {
 
         ensureChannel(appContext)
 
+        val safeDurationMs = durationMs.coerceAtLeast(1_000L)
         val token: Long
         val supersededPath: String?
         synchronized(stateLock) {
             pendingCleanupRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingCleanupRunnable = null
             supersededPath = activeFilePath?.takeIf { it != shareFilePath }
-            token = activeSessionToken.incrementAndGet()
+            token = nextSessionToken()
             activeFilePath = shareFilePath
         }
-        deleteFileSafely(supersededPath)
+        deleteCacheFileSafely(appContext, supersededPath)
 
-        val contentEditPendingIntent = buildActionPendingIntent(
+        val contentEditPendingIntent = buildActivityActionPendingIntent(
             context = appContext,
             action = CapsuleActionReceiver.ACTION_EDIT,
             requestCode = REQUEST_CODE_CONTENT,
@@ -115,7 +116,7 @@ object LiveCaptureCapsuleManager {
             shareUri = shareUri,
             sessionToken = token
         )
-        val sharePendingIntent = buildActionPendingIntent(
+        val sharePendingIntent = buildActivityActionPendingIntent(
             context = appContext,
             action = CapsuleActionReceiver.ACTION_SHARE,
             requestCode = REQUEST_CODE_SHARE,
@@ -123,7 +124,7 @@ object LiveCaptureCapsuleManager {
             shareUri = shareUri,
             sessionToken = token
         )
-        val editPendingIntent = buildActionPendingIntent(
+        val editPendingIntent = buildActivityActionPendingIntent(
             context = appContext,
             action = CapsuleActionReceiver.ACTION_EDIT,
             requestCode = REQUEST_CODE_EDIT,
@@ -131,9 +132,8 @@ object LiveCaptureCapsuleManager {
             shareUri = shareUri,
             sessionToken = token
         )
-        val discardPendingIntent = buildActionPendingIntent(
+        val discardPendingIntent = buildBroadcastDiscardPendingIntent(
             context = appContext,
-            action = CapsuleActionReceiver.ACTION_DISCARD,
             requestCode = REQUEST_CODE_DISCARD,
             shareFilePath = shareFilePath,
             shareUri = shareUri,
@@ -162,12 +162,13 @@ object LiveCaptureCapsuleManager {
         } else {
             "SafeShot · Ready to share"
         }
-        val expiresAtWallMs = System.currentTimeMillis() + durationMs
+        val durationSeconds = (safeDurationMs / 1_000L).coerceAtLeast(1L)
+        val expiresAtWallMs = System.currentTimeMillis() + safeDurationMs
 
         val builder = Notification.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_safeshot)
             .setContentTitle(title)
-            .setContentText("Auto-clears in 60s · Not saved to gallery")
+            .setContentText("Auto-clears in ${durationSeconds}s · Not saved to gallery")
             .setContentIntent(contentEditPendingIntent)
             .setCategory(Notification.CATEGORY_STATUS)
             .setOngoing(true)
@@ -176,7 +177,7 @@ object LiveCaptureCapsuleManager {
             .setWhen(expiresAtWallMs)
             .setUsesChronometer(true)
             .setChronometerCountDown(true)
-            .setTimeoutAfter(durationMs)
+            .setTimeoutAfter(safeDurationMs)
             .addAction(shareAction)
             .addAction(editAction)
             .addAction(discardAction)
@@ -213,7 +214,7 @@ object LiveCaptureCapsuleManager {
         synchronized(stateLock) {
             if (token == activeSessionToken.get()) {
                 pendingCleanupRunnable = cleanupRunnable
-                mainHandler.postDelayed(cleanupRunnable, durationMs)
+                mainHandler.postDelayed(cleanupRunnable, safeDurationMs)
             }
         }
 
@@ -223,16 +224,18 @@ object LiveCaptureCapsuleManager {
     fun dismiss(
         context: Context,
         deleteFile: Boolean = true,
-        expectedToken: Long? = null
+        expectedToken: Long? = null,
+        fallbackFilePath: String? = null
     ) {
         val pathToDelete: String?
         synchronized(stateLock) {
-            if (expectedToken != null && expectedToken != activeSessionToken.get()) {
+            val currentToken = activeSessionToken.get()
+            if (expectedToken != null && currentToken != 0L && expectedToken != currentToken) {
                 return
             }
             pendingCleanupRunnable?.let { mainHandler.removeCallbacks(it) }
             pendingCleanupRunnable = null
-            pathToDelete = activeFilePath
+            pathToDelete = activeFilePath ?: fallbackFilePath
             activeFilePath = null
         }
 
@@ -240,11 +243,21 @@ object LiveCaptureCapsuleManager {
         appContext.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
 
         if (deleteFile) {
-            deleteFileSafely(pathToDelete)
+            deleteCacheFileSafely(appContext, pathToDelete)
         }
     }
 
-    private fun buildActionPendingIntent(
+    private fun nextSessionToken(): Long {
+        while (true) {
+            val prev = activeSessionToken.get()
+            val next = maxOf(prev + 1L, System.currentTimeMillis().coerceAtLeast(1L))
+            if (activeSessionToken.compareAndSet(prev, next)) {
+                return next
+            }
+        }
+    }
+
+    private fun buildActivityActionPendingIntent(
         context: Context,
         action: String,
         requestCode: Int,
@@ -252,9 +265,32 @@ object LiveCaptureCapsuleManager {
         shareUri: Uri,
         sessionToken: Long
     ): PendingIntent {
-        val intent = Intent(context, CapsuleActionReceiver::class.java).apply {
+        val intent = Intent(context, CapsuleActionActivity::class.java).apply {
             this.action = action
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
             putExtra(CapsuleActionReceiver.EXTRA_ACTION, action)
+            putExtra(CapsuleActionReceiver.EXTRA_FILE_PATH, shareFilePath)
+            putExtra(CapsuleActionReceiver.EXTRA_URI, shareUri)
+            putExtra(CapsuleActionReceiver.EXTRA_SESSION_TOKEN, sessionToken)
+        }
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun buildBroadcastDiscardPendingIntent(
+        context: Context,
+        requestCode: Int,
+        shareFilePath: String,
+        shareUri: Uri,
+        sessionToken: Long
+    ): PendingIntent {
+        val intent = Intent(context, CapsuleActionReceiver::class.java).apply {
+            this.action = CapsuleActionReceiver.ACTION_DISCARD
+            putExtra(CapsuleActionReceiver.EXTRA_ACTION, CapsuleActionReceiver.ACTION_DISCARD)
             putExtra(CapsuleActionReceiver.EXTRA_FILE_PATH, shareFilePath)
             putExtra(CapsuleActionReceiver.EXTRA_URI, shareUri)
             putExtra(CapsuleActionReceiver.EXTRA_SESSION_TOKEN, sessionToken)
@@ -267,12 +303,16 @@ object LiveCaptureCapsuleManager {
         )
     }
 
-    private fun deleteFileSafely(filePath: String?) {
+    private fun deleteCacheFileSafely(context: Context, filePath: String?) {
         if (filePath.isNullOrBlank()) return
         runCatching {
-            val file = File(filePath)
-            if (file.exists()) {
-                file.delete()
+            val cacheCanonical = context.applicationContext.cacheDir.canonicalFile
+            val target = File(filePath).canonicalFile
+            val cachePrefix = cacheCanonical.path.let {
+                if (it.endsWith(File.separator)) it else it + File.separator
+            }
+            if (target.path.startsWith(cachePrefix) && target.isFile) {
+                target.delete()
             }
         }
     }
