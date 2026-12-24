@@ -8,11 +8,14 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.content.FileProvider
 import com.safeshot.app.animation.RedactionExportStyle
 import com.safeshot.app.editor.RedactionPreviewRenderer
 import com.safeshot.app.model.EditorDocument
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -91,6 +94,54 @@ class MediaStoreSafeExporter(
         }
     }
 
+    override suspend fun exportToCacheForShare(
+        original: Bitmap,
+        document: EditorDocument,
+        statusBarHeightPx: Int,
+        exportStyle: RedactionExportStyle,
+        isDarkTheme: Boolean
+    ): Result<ShareCacheExportResult> = withContext(Dispatchers.IO) {
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val shareDir = File(context.cacheDir, SHARE_CACHE_DIR)
+        val outFile = File(shareDir, "SafeShot_share_$timestamp.png")
+
+        var redactedBitmap: Bitmap? = null
+        try {
+            if (!shareDir.exists() && !shareDir.mkdirs()) {
+                throw IOException("Failed to create share cache directory: ${shareDir.absolutePath}")
+            }
+
+            redactedBitmap = RedactionPreviewRenderer.renderFlattenedBitmap(
+                original = original,
+                document = document,
+                statusBarHeightPx = statusBarHeightPx,
+                exportStyle = exportStyle,
+                isDarkTheme = isDarkTheme
+            )
+
+            FileOutputStream(outFile).use { out ->
+                val ok = redactedBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                if (!ok) {
+                    throw IOException("Failed to encode PNG for ${outFile.name}")
+                }
+                out.flush()
+            }
+
+            val authority = "${context.packageName}.fileprovider"
+            val uri = FileProvider.getUriForFile(context, authority, outFile)
+            Result.success(ShareCacheExportResult(uri = uri, file = outFile))
+        } catch (t: Throwable) {
+            if (outFile.exists()) {
+                outFile.delete()
+            }
+            Result.failure(t)
+        } finally {
+            if (redactedBitmap != null && redactedBitmap !== original && !redactedBitmap.isRecycled) {
+                redactedBitmap.recycle()
+            }
+        }
+    }
+
     private fun savePngToGallery(
         bitmap: Bitmap,
         displayName: String,
@@ -129,6 +180,9 @@ class MediaStoreSafeExporter(
     }
 
     companion object {
+        private const val SHARE_CACHE_DIR = "shared_exports"
+        private const val DEFAULT_SHARE_CACHE_MAX_AGE_MS = 10 * 60 * 1000L
+
         /**
          * Builds a Samsung One UI-friendly Sharesheet Intent.
          * Attaches ClipData so the preview thumbnail renders reliably in the share sheet.
@@ -143,6 +197,38 @@ class MediaStoreSafeExporter(
             return Intent.createChooser(sendIntent, null).apply {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
+        }
+
+        fun deleteShareCacheFile(file: File): Boolean {
+            return try {
+                file.exists() && file.delete()
+            } catch (_: SecurityException) {
+                false
+            }
+        }
+
+        fun deleteShareCacheFileByPath(path: String?): Boolean {
+            if (path.isNullOrBlank()) return false
+            return deleteShareCacheFile(File(path))
+        }
+
+        fun cleanupExpiredShareCache(
+            context: Context,
+            maxAgeMs: Long = DEFAULT_SHARE_CACHE_MAX_AGE_MS
+        ): Int {
+            val shareDir = File(context.cacheDir, SHARE_CACHE_DIR)
+            if (!shareDir.isDirectory) return 0
+            val files = shareDir.listFiles() ?: return 0
+            val now = System.currentTimeMillis()
+            var deletedCount = 0
+            for (file in files) {
+                if (file.isFile && (now - file.lastModified()) > maxAgeMs) {
+                    if (deleteShareCacheFile(file)) {
+                        deletedCount++
+                    }
+                }
+            }
+            return deletedCount
         }
     }
 }
