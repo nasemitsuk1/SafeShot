@@ -17,32 +17,33 @@ class LongScrollGestureMathTest {
     }
 
     @Test
-    fun verticalScrollCone_allowsStraightAndNaturalThumbArcsWithin25Deg() {
+    fun verticalScroll_capturesVerticalAndSteepDiagonalStrokes() {
         // Straight up and straight down
-        assertTrue(LongScrollGestureMath.isWithinVerticalScrollCone(0f, -100f))
-        assertTrue(LongScrollGestureMath.isWithinVerticalScrollCone(0f, 100f))
+        assertTrue(LongScrollGestureMath.shouldLockToVerticalScroll(0f, -100f))
+        assertTrue(LongScrollGestureMath.shouldLockToVerticalScroll(0f, 100f))
 
-        // 15° and 24° tilts in all 4 vertical quadrants -> Scroll
-        for (angle in listOf(10.0, 18.0, 24.5)) {
+        // 15°, 30°, and 45° from vertical all scroll rather than starting vertical redaction
+        for (angle in listOf(10.0, 25.0, 35.0, 45.0)) {
             val (dx, dy) = vectorAtAngleFromVertical(angle)
-            assertTrue("+$angle deg down", LongScrollGestureMath.isWithinVerticalScrollCone(dx, dy))
-            assertTrue("-$angle deg down", LongScrollGestureMath.isWithinVerticalScrollCone(-dx, dy))
-            assertTrue("+$angle deg up", LongScrollGestureMath.isWithinVerticalScrollCone(dx, -dy))
-            assertTrue("-$angle deg up", LongScrollGestureMath.isWithinVerticalScrollCone(-dx, -dy))
+            assertTrue("+$angle deg down", LongScrollGestureMath.shouldLockToVerticalScroll(dx, dy))
+            assertTrue("-$angle deg down", LongScrollGestureMath.shouldLockToVerticalScroll(-dx, dy))
+            assertTrue("+$angle deg up", LongScrollGestureMath.shouldLockToVerticalScroll(dx, -dy))
+            assertTrue("-$angle deg up", LongScrollGestureMath.shouldLockToVerticalScroll(-dx, -dy))
         }
     }
 
     @Test
-    fun verticalScrollCone_releasesDiagonalAndHorizontalStrokesForDrawing() {
-        // Horizontal bars
-        assertFalse(LongScrollGestureMath.isWithinVerticalScrollCone(100f, 0f))
-        assertFalse(LongScrollGestureMath.isWithinVerticalScrollCone(-100f, 8f))
+    fun horizontalRedactionStroke_triggersOnlyOnHorizontalInitiatedGestures() {
+        // Pure horizontal and slight-tilt horizontal strokes -> Direct Draw
+        assertTrue(LongScrollGestureMath.isHorizontalRedactionStroke(100f, 0f))
+        assertTrue(LongScrollGestureMath.isHorizontalRedactionStroke(-100f, 18f))
 
-        // 26°, 35°, 45° (avatar/QR diagonal box!), and 65° strokes -> outside cone -> Direct Draw
-        for (angle in listOf(26.0, 35.0, 45.0, 65.0)) {
+        // 60° and 75° from vertical (30° and 15° from horizontal) -> Horizontal Draw
+        for (angle in listOf(60.0, 75.0)) {
             val (dx, dy) = vectorAtAngleFromVertical(angle)
-            assertFalse("+$angle deg should draw", LongScrollGestureMath.isWithinVerticalScrollCone(dx, dy))
-            assertFalse("-$angle deg should draw", LongScrollGestureMath.isWithinVerticalScrollCone(-dx, -dy))
+            assertTrue("+$angle deg should draw", LongScrollGestureMath.isHorizontalRedactionStroke(dx, dy))
+            assertTrue("-$angle deg should draw", LongScrollGestureMath.isHorizontalRedactionStroke(-dx, -dy))
+            assertFalse("+$angle deg should not scroll", LongScrollGestureMath.shouldLockToVerticalScroll(dx, dy))
         }
     }
 

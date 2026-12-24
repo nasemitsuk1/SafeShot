@@ -59,7 +59,6 @@ object EditorTransitionBitmapBuilder {
             canvas.drawLine(0f, y, imgW.toFloat(), y, linePaint)
         }
 
-        val selectedId = document.items.firstOrNull { it.isEnabled }?.id
         val dashCancelled = DashPathEffect(
             floatArrayOf(10f * effectiveDensity, 7f * effectiveDensity),
             0f
@@ -92,7 +91,6 @@ object EditorTransitionBitmapBuilder {
             drawDelicateGlassBorder(
                 canvas = canvas,
                 rect = r,
-                isSelected = item.id == selectedId,
                 isDarkTheme = isDarkTheme,
                 density = effectiveDensity
             )
@@ -104,7 +102,6 @@ object EditorTransitionBitmapBuilder {
     private fun drawDelicateGlassBorder(
         canvas: Canvas,
         rect: RectF,
-        isSelected: Boolean,
         isDarkTheme: Boolean,
         density: Float
     ) {
@@ -127,17 +124,12 @@ object EditorTransitionBitmapBuilder {
         val innerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = innerStrokeW
-            color = when {
-                isDarkTheme && isSelected -> 0x66FFFFFF
-                isDarkTheme -> 0x3DFFFFFF
-                isSelected -> 0xD1FFFFFF.toInt()
-                else -> 0xB3FFFFFF.toInt()
-            }
+            color = if (isDarkTheme) 0x3DFFFFFF else 0xB3FFFFFF.toInt()
         }
         canvas.drawRoundRect(innerRect, innerCornerR, innerCornerR, innerPaint)
 
-        // 2. Hair-thin outer contrast rim
-        val outerStrokeW = (if (isSelected) 1.0f else 0.6f) * density
+        // 2. Hair-thin neutral outer contrast rim (no blue selection outline)
+        val outerStrokeW = 0.6f * density
         val outerOutset = outerStrokeW * 0.5f
         val outerRect = RectF(
             rect.left - outerOutset,
@@ -149,12 +141,7 @@ object EditorTransitionBitmapBuilder {
         val outerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = outerStrokeW
-            color = when {
-                isSelected && isDarkTheme -> 0x573979FF
-                isSelected -> 0x59357AFF
-                isDarkTheme -> 0x52000000
-                else -> 0x210F172A
-            }
+            color = if (isDarkTheme) 0x52000000 else 0x210F172A
         }
         canvas.drawRoundRect(outerRect, outerCornerR, outerCornerR, outerPaint)
     }

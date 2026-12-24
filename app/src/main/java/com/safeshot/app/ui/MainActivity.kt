@@ -630,7 +630,7 @@ private fun MainSetupScreenContent(
                 OneUiInsetDivider()
                 OneUiActionRow(
                     title = "Preview long-capture editor",
-                    subtitle = "Test 5-screen tiled scrolling, ±25° swipe gestures, and 400ms scroll-to-top.",
+                    subtitle = "Test 5-screen tiled scrolling, horizontal redaction swipe, and 400ms scroll-to-top.",
                     onClick = {
                         val preferDark = when (animThemeMode) {
                             LumaVeilThemeMode.SYSTEM -> systemDark

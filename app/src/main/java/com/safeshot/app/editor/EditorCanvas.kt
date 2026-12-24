@@ -61,7 +61,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-private enum class ResizeHandle { NW, NE, SW, SE, N, S }
+private enum class ResizeHandle { NW, NE, SW, SE }
 
 /**
  * Per-box LumaVeil animation state:
@@ -219,7 +219,6 @@ fun EditorCanvas(
     val coneSampleSlopPx = with(density) { 12.dp.toPx() }
     val drawMinSlopPx = with(density) { 10.dp.toPx() }
     val handleHitRadiusPx = with(density) { 24.dp.toPx() }
-    val edgeHandleHitRadiusPx = with(density) { 20.dp.toPx() }
     val minHandleHitRadiusPx = with(density) { 10.dp.toPx() }
     val bracketOutsetSelectedPx = with(density) { 4.dp.toPx() }
 
@@ -560,7 +559,7 @@ fun EditorCanvas(
                         val startImagePt = initialTransform.screenToImageOffset(startScreenPt, imgW, imgH)
                         val canScrollV = initialTransform.canScrollVertically
 
-                        // 1. Check 4 corner handles + top/bottom edge midpoint handles of currently selected active box
+                        // 1. Check 4 corner handles of currently selected active box
                         var activeGesture: ActiveGesture? = null
                         val selectedItem = doc.items.firstOrNull { it.id == latestSelectedId && it.isEnabled }
                         if (selectedItem != null) {
@@ -578,24 +577,12 @@ fun EditorCanvas(
                             val hitCorner = corners.minByOrNull { (_, pos) ->
                                 hypot(startScreenPt.x - pos.x, startScreenPt.y - pos.y)
                             }
-                            val hitHandle: ResizeHandle? = when {
-                                hitCorner != null &&
-                                    hypot(startScreenPt.x - hitCorner.second.x, startScreenPt.y - hitCorner.second.y) <= dynamicCornerRadius -> {
-                                    hitCorner.first
-                                }
-                                sr.width() >= 44f * densityScalar -> {
-                                    val edgeRadius = min(edgeHandleHitRadiusPx, max(minHandleHitRadiusPx, sr.height() * 0.28f))
-                                    val topMid = Offset(sr.centerX(), sr.top - bracketOutsetSelectedPx * 0.5f)
-                                    val botMid = Offset(sr.centerX(), sr.bottom + bracketOutsetSelectedPx * 0.5f)
-                                    val dTop = hypot(startScreenPt.x - topMid.x, startScreenPt.y - topMid.y)
-                                    val dBot = hypot(startScreenPt.x - botMid.x, startScreenPt.y - botMid.y)
-                                    when {
-                                        dTop <= edgeRadius && dTop <= dBot -> ResizeHandle.N
-                                        dBot <= edgeRadius -> ResizeHandle.S
-                                        else -> null
-                                    }
-                                }
-                                else -> null
+                            val hitHandle: ResizeHandle? = if (hitCorner != null &&
+                                hypot(startScreenPt.x - hitCorner.second.x, startScreenPt.y - hitCorner.second.y) <= dynamicCornerRadius
+                            ) {
+                                hitCorner.first
+                            } else {
+                                null
                             }
 
                             if (hitHandle != null) {
@@ -889,7 +876,7 @@ fun EditorCanvas(
                                             val dist = hypot(dxTotal, dyTotal)
                                             val threshold = if (canScrollV) coneSampleSlopPx else tapSlopPx
                                             if (dist >= threshold) {
-                                                if (canScrollV && LongScrollGestureMath.isWithinVerticalScrollCone(dxTotal, dyTotal)) {
+                                                if (canScrollV && LongScrollGestureMath.shouldLockToVerticalScroll(dxTotal, dyTotal)) {
                                                     g.mode = UnselectedMode.SCROLL
                                                     val nextScroll = (scrollY - dyTotal).coerceIn(0f, curTransform.maxScrollY)
                                                     scrollY = nextScroll
@@ -938,7 +925,7 @@ fun EditorCanvas(
                                                 val dxTotal = curScreenPt.x - g.startScreenPt.x
                                                 val dyTotal = curScreenPt.y - g.startScreenPt.y
                                                 if (hypot(dxTotal, dyTotal) >= coneSampleSlopPx) {
-                                                    if (LongScrollGestureMath.isWithinVerticalScrollCone(dxTotal, dyTotal)) {
+                                                    if (LongScrollGestureMath.shouldLockToVerticalScroll(dxTotal, dyTotal)) {
                                                         g.mode = EmptyMode.SCROLL
                                                         scrollY = (scrollY - dyTotal).coerceIn(0f, curTransform.maxScrollY)
                                                         g.lastScreenPt = curScreenPt
@@ -1046,8 +1033,6 @@ fun EditorCanvas(
                 drawRedactionChrome(
                     sr = sr,
                     isEnabled = item.isEnabled,
-                    isSelected = item.id == selectedId && item.isEnabled,
-                    showVerticalResizePills = drawTransform.isLongImage,
                     isPreviewSolid = isPreviewSolid,
                     isDarkTheme = isDarkTheme,
                     bracketAlpha = bracketAlpha,
@@ -1068,7 +1053,6 @@ fun EditorCanvas(
                     )
                     drawDelicateGlassBorder(
                         sr = sr,
-                        isSelected = true,
                         isDarkTheme = isDarkTheme,
                         alpha = 1f
                     )
@@ -1162,12 +1146,6 @@ private fun applyHandleResize(
             r = (orig.right + dx).coerceIn(minR, maxR)
             b = (orig.bottom + dy).coerceIn(minB, maxB)
         }
-        ResizeHandle.N -> {
-            t = (orig.top + dy).coerceIn(minT, maxT)
-        }
-        ResizeHandle.S -> {
-            b = (orig.bottom + dy).coerceIn(minB, maxB)
-        }
     }
     return RectF(l, t, r, b)
 }
@@ -1226,8 +1204,6 @@ private fun computeManualStrokeRect(
 private fun DrawScope.drawRedactionChrome(
     sr: RectF,
     isEnabled: Boolean,
-    isSelected: Boolean,
-    showVerticalResizePills: Boolean,
     isPreviewSolid: Boolean,
     isDarkTheme: Boolean,
     bracketAlpha: Float,
@@ -1275,53 +1251,18 @@ private fun DrawScope.drawRedactionChrome(
     if (bracketAlpha > 0.01f) {
         drawDelicateGlassBorder(
             sr = sr,
-            isSelected = isSelected,
             isDarkTheme = isDarkTheme,
             alpha = bracketAlpha
         )
-        if (isSelected && showVerticalResizePills && sr.width() >= 44.dp.toPx()) {
-            drawVerticalResizeEdgePills(
-                sr = sr,
-                isDarkTheme = isDarkTheme,
-                alpha = bracketAlpha
-            )
-        }
     }
-}
-
-private fun DrawScope.drawVerticalResizeEdgePills(
-    sr: RectF,
-    isDarkTheme: Boolean,
-    alpha: Float
-) {
-    val pillW = min(20.dp.toPx(), sr.width() * 0.28f)
-    val pillH = 2.6.dp.toPx()
-    val pillColor = if (isDarkTheme) {
-        Color(0xFF60A5FA).copy(alpha = 0.85f * alpha)
-    } else {
-        Color(0xFF2563EB).copy(alpha = 0.78f * alpha)
-    }
-    val cx = sr.centerX()
-    drawRoundRect(
-        color = pillColor,
-        topLeft = Offset(cx - pillW * 0.5f, sr.top - pillH * 0.5f),
-        size = Size(pillW, pillH),
-        cornerRadius = CornerRadius(pillH, pillH)
-    )
-    drawRoundRect(
-        color = pillColor,
-        topLeft = Offset(cx - pillW * 0.5f, sr.bottom - pillH * 0.5f),
-        size = Size(pillW, pillH),
-        cornerRadius = CornerRadius(pillH, pillH)
-    )
 }
 
 /**
  * Delicate dual-layer frosted-glass rim flush with the redaction box and its rounded corners.
+ * Neutral glass edge only (no blue selection outline).
  */
 private fun DrawScope.drawDelicateGlassBorder(
     sr: RectF,
-    isSelected: Boolean,
     isDarkTheme: Boolean,
     alpha: Float
 ) {
@@ -1338,11 +1279,9 @@ private fun DrawScope.drawDelicateGlassBorder(
     val innerCornerR = (cornerR - innerInset).coerceAtLeast(0f)
 
     val innerColor = if (isDarkTheme) {
-        val baseAlpha = if (isSelected) 0.40f else 0.24f
-        Color.White.copy(alpha = baseAlpha * alpha)
+        Color.White.copy(alpha = 0.24f * alpha)
     } else {
-        val baseAlpha = if (isSelected) 0.82f else 0.70f
-        Color.White.copy(alpha = baseAlpha * alpha)
+        Color.White.copy(alpha = 0.70f * alpha)
     }
 
     drawRoundRect(
@@ -1353,15 +1292,14 @@ private fun DrawScope.drawDelicateGlassBorder(
         style = Stroke(width = innerStrokeW)
     )
 
-    val outerStrokeW = (if (isSelected) 1.0.dp else 0.6.dp).toPx()
+    val outerStrokeW = 0.6.dp.toPx()
     val outerOutset = outerStrokeW * 0.5f
     val outerCornerR = cornerR + outerOutset
 
-    val outerColor = when {
-        isSelected && isDarkTheme -> Color(0xFF3979FF).copy(alpha = 0.34f * alpha)
-        isSelected -> Color(0xFF357AFF).copy(alpha = 0.35f * alpha)
-        isDarkTheme -> Color.Black.copy(alpha = 0.32f * alpha)
-        else -> Color(0xFF0F172A).copy(alpha = 0.13f * alpha)
+    val outerColor = if (isDarkTheme) {
+        Color.Black.copy(alpha = 0.32f * alpha)
+    } else {
+        Color(0xFF0F172A).copy(alpha = 0.13f * alpha)
     }
 
     drawRoundRect(

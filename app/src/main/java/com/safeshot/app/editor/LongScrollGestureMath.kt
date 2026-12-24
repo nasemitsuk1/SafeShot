@@ -3,42 +3,46 @@ package com.safeshot.app.editor
 import android.graphics.RectF
 import kotlin.math.abs
 import kotlin.math.min
-import kotlin.math.tan
 
 /**
  * Pure geometry and gesture-arbitration math for normal and long-screenshot canvas interaction.
  */
 object LongScrollGestureMath {
-    const val VERTICAL_SCROLL_CONE_HALF_ANGLE_DEG = 25f
+    /**
+     * In scrollable long-image mode, single-finger strokes must start predominantly horizontal
+     * (`|dx| > |dy| * 1.2f`, within ~39.8° of horizontal) to enter manual redaction drawing.
+     * Any vertical or steep-diagonal gesture scrolls the long screenshot instead.
+     * Once locked into drawing, pulling down/up in the same stroke still expands height across
+     * multiple lines or square regions.
+     */
+    const val HORIZONTAL_DRAW_RATIO = 1.2f
     const val MIN_ZOOM = 1f
     const val MAX_ZOOM = 4f
     private const val LONG_ASPECT_THRESHOLD = 1.12f
 
-    private val DEFAULT_TAN_HALF_ANGLE =
-        tan(Math.toRadians(VERTICAL_SCROLL_CONE_HALF_ANGLE_DEG.toDouble())).toFloat()
-
     /**
-     * Returns true when the displacement vector `(dx, dy)` falls within `±halfAngleDeg`
-     * of the vertical axis (straight up or straight down).
-     *
-     * At `25°`, `|dx| <= |dy| * 0.4663f`, leaving a wide `130°` outer fan for horizontal
-     * bars and natural `45°` diagonal multi-line / avatar / QR box strokes.
+     * Returns true when `(dx, dy)` is clearly horizontal-dominant (`|dx| > |dy| * ratio`)
+     * and should lock into manual redaction drawing rather than scrolling.
      */
-    fun isWithinVerticalScrollCone(
+    fun isHorizontalRedactionStroke(
         dx: Float,
         dy: Float,
-        halfAngleDeg: Float = VERTICAL_SCROLL_CONE_HALF_ANGLE_DEG
+        ratio: Float = HORIZONTAL_DRAW_RATIO
     ): Boolean {
-        val ady = abs(dy)
-        if (ady <= 1e-4f) return false
         val adx = abs(dx)
-        val tanLimit = if (halfAngleDeg == VERTICAL_SCROLL_CONE_HALF_ANGLE_DEG) {
-            DEFAULT_TAN_HALF_ANGLE
-        } else {
-            tan(Math.toRadians(halfAngleDeg.toDouble())).toFloat()
-        }
-        return adx <= ady * tanLimit
+        if (adx <= 1e-4f) return false
+        return adx > abs(dy) * ratio
     }
+
+    /**
+     * Returns true when a scrollable gesture should lock to vertical scrolling
+     * (all vertical and steep-diagonal movements outside the horizontal redaction band).
+     */
+    fun shouldLockToVerticalScroll(
+        dx: Float,
+        dy: Float,
+        horizontalRatio: Float = HORIZONTAL_DRAW_RATIO
+    ): Boolean = !isHorizontalRedactionStroke(dx, dy, horizontalRatio)
 
     /**
      * Determines whether an image should open in fit-width vertical scrolling mode rather than
