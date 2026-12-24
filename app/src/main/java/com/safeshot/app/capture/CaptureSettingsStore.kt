@@ -15,6 +15,8 @@ object CaptureSettingsStore {
     private const val KEY_ANIMATION_DURATION_MS = "luma_veil_duration_ms"
     private const val KEY_ANIMATION_THEME_MODE = "luma_veil_theme_mode"
     private const val KEY_ANIMATION_ALTERNATE_NEXT_DARK = "luma_veil_alternate_next_dark"
+    private const val KEY_SHARE_ONLY_DEFAULT = "share_only_default"
+    private const val KEY_LIVE_CAPSULE_MODE_ENABLED = "live_capsule_mode_enabled"
 
     const val DEFAULT_OHO_DELAY_MS = 180L
     const val DEFAULT_TILE_DELAY_MS = 500L
@@ -22,6 +24,8 @@ object CaptureSettingsStore {
     const val DEFAULT_SAVE_ORIGINAL_ENABLED = true
     const val DEFAULT_ANIMATION_ENABLED = true
     const val DEFAULT_ANIMATION_DURATION_MS = 1000L
+    const val DEFAULT_SHARE_ONLY_DEFAULT = true
+    const val DEFAULT_LIVE_CAPSULE_MODE_ENABLED = false
 
     fun getOhoDelayMs(context: Context): Long {
         return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -127,5 +131,29 @@ object CaptureSettingsStore {
         val nextDark = prefs.getBoolean(KEY_ANIMATION_ALTERNATE_NEXT_DARK, false)
         prefs.edit().putBoolean(KEY_ANIMATION_ALTERNATE_NEXT_DARK, !nextDark).apply()
         return nextDark
+    }
+
+    fun getShareOnlyDefault(context: Context): Boolean {
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SHARE_ONLY_DEFAULT, DEFAULT_SHARE_ONLY_DEFAULT)
+    }
+
+    fun setShareOnlyDefault(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SHARE_ONLY_DEFAULT, enabled)
+            .apply()
+    }
+
+    fun getLiveCapsuleModeEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_LIVE_CAPSULE_MODE_ENABLED, DEFAULT_LIVE_CAPSULE_MODE_ENABLED)
+    }
+
+    fun setLiveCapsuleModeEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_LIVE_CAPSULE_MODE_ENABLED, enabled)
+            .apply()
     }
 }
