@@ -1,5 +1,6 @@
 package com.safeshot.app.detection
 
+import android.content.Context
 import android.graphics.Bitmap
 import com.safeshot.app.model.RedactionItem
 
@@ -17,4 +18,15 @@ interface PrivacyDetector {
 object PrivacyDetectorRegistry {
     @Volatile
     var activeDetector: PrivacyDetector? = MlKitPrivacyDetector()
+
+    /**
+     * Installs an [MlKitPrivacyDetector] wired to dynamically read active keywords from
+     * [AlwaysHideKeywordStore] on every [PrivacyDetector.detect] call.
+     */
+    fun configure(context: Context) {
+        val appContext = context.applicationContext
+        activeDetector = MlKitPrivacyDetector {
+            AlwaysHideKeywordStore.getActiveTerms(appContext)
+        }
+    }
 }

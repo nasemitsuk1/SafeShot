@@ -33,7 +33,9 @@ import kotlin.math.min
  *
  * All three engines execute concurrently so detection completes inside Phase 1 of LumaVeil.
  */
-class MlKitPrivacyDetector : PrivacyDetector {
+class MlKitPrivacyDetector @JvmOverloads constructor(
+    private val customKeywordsProvider: () -> List<String> = { emptyList() }
+) : PrivacyDetector {
 
     private val textRecognizer: TextRecognizer by lazy {
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
@@ -67,8 +69,9 @@ class MlKitPrivacyDetector : PrivacyDetector {
 
         val ocrDeferred = async {
             runCatching {
+                val customKeywords = customKeywordsProvider()
                 val ocrText = textRecognizer.process(inputImage).awaitResult()
-                SensitiveTextRuleEngine.extractFromOcr(ocrText, imgW, imgH)
+                SensitiveTextRuleEngine.extractFromOcr(ocrText, imgW, imgH, customKeywords)
             }.onFailure { e ->
                 Log.w(TAG, "ML Kit Chinese OCR failed", e)
             }.getOrDefault(emptyList())
@@ -149,8 +152,13 @@ class MlKitPrivacyDetector : PrivacyDetector {
                 kept.add(candidate)
             } else {
                 val existing = kept[existingIdx]
-                // Keep the tighter or higher-priority box (prefer specific regex/vision over generic Account ID)
-                val preferCandidate = existing.label == "Account ID" && candidate.label != "Account ID"
+                // Keep the higher-priority box: Custom Keyword > specific regex/vision > generic Account ID
+                val customLabel = SensitiveTextRuleEngine.CUSTOM_KEYWORD_LABEL
+                val preferCandidate = when {
+                    existing.label == customLabel -> false
+                    candidate.label == customLabel -> true
+                    else -> existing.label == "Account ID" && candidate.label != "Account ID"
+                }
                 if (preferCandidate) {
                     kept[existingIdx] = candidate
                 }
