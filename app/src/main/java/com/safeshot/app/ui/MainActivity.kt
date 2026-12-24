@@ -494,7 +494,7 @@ private fun MainSetupScreenContent(
                         .fillMaxWidth()
                         .padding(
                             horizontal = OneUiTokens.RowHorizontalPadding,
-                            vertical = 12.dp
+                            vertical = OneUiTokens.RowVerticalPadding
                         ),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -503,9 +503,11 @@ private fun MainSetupScreenContent(
                         Text(
                             text = "Test 60s Capsule",
                             color = colors.textPrimary,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Medium
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Medium,
+                            lineHeight = 22.sp
                         )
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = "Posts a sample redacted capsule to Now Bar.",
                             color = colors.textSecondary,
@@ -571,6 +573,7 @@ private fun MainSetupScreenContent(
             }
 
             // Group 2: LumaVeil transition (Eye comfort shield split-switch + native pill slider)
+            OneUiSectionHeader(title = "LumaVeil transition")
             OneUiGroupCard {
                 OneUiSplitSwitchRow(
                     title = "Transition effect",
