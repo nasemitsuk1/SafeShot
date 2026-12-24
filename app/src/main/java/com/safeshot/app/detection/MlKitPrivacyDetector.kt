@@ -33,7 +33,9 @@ import kotlin.math.min
  *
  * All three engines execute concurrently so detection completes inside Phase 1 of LumaVeil.
  */
-class MlKitPrivacyDetector : PrivacyDetector {
+class MlKitPrivacyDetector @JvmOverloads constructor(
+    private val customKeywordsProvider: () -> List<String> = { emptyList() }
+) : PrivacyDetector {
 
     private val textRecognizer: TextRecognizer by lazy {
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
@@ -67,8 +69,9 @@ class MlKitPrivacyDetector : PrivacyDetector {
 
         val ocrDeferred = async {
             runCatching {
+                val customKeywords = customKeywordsProvider()
                 val ocrText = textRecognizer.process(inputImage).awaitResult()
-                SensitiveTextRuleEngine.extractFromOcr(ocrText, imgW, imgH)
+                SensitiveTextRuleEngine.extractFromOcr(ocrText, imgW, imgH, customKeywords)
             }.onFailure { e ->
                 Log.w(TAG, "ML Kit Chinese OCR failed", e)
             }.getOrDefault(emptyList())
@@ -149,11 +152,32 @@ class MlKitPrivacyDetector : PrivacyDetector {
                 kept.add(candidate)
             } else {
                 val existing = kept[existingIdx]
-                // Keep the tighter or higher-priority box (prefer specific regex/vision over generic Account ID)
-                val preferCandidate = existing.label == "Account ID" && candidate.label != "Account ID"
-                if (preferCandidate) {
-                    kept[existingIdx] = candidate
+                // Keep the higher-priority box: Custom Keyword > specific regex/vision > generic Account ID
+                val customLabel = SensitiveTextRuleEngine.CUSTOM_KEYWORD_LABEL
+                val preferCandidate = when {
+                    existing.label == customLabel -> false
+                    candidate.label == customLabel -> true
+                    else -> existing.label == "Account ID" && candidate.label != "Account ID"
                 }
+                val winner = if (preferCandidate) candidate else existing
+                val loser = if (preferCandidate) existing else candidate
+                val resolved = if (
+                    computeIoU(winner.bounds, loser.bounds) < 0.65f &&
+                    isMostlyContained(winner.bounds, loser.bounds)
+                ) {
+                    // Preserve full coverage when a smaller winner (e.g. Custom Keyword) is inside a larger sensitive box
+                    winner.copy(
+                        bounds = RectF(
+                            min(winner.bounds.left, loser.bounds.left),
+                            min(winner.bounds.top, loser.bounds.top),
+                            max(winner.bounds.right, loser.bounds.right),
+                            max(winner.bounds.bottom, loser.bounds.bottom)
+                        )
+                    )
+                } else {
+                    winner
+                }
+                kept[existingIdx] = resolved
             }
         }
         return kept

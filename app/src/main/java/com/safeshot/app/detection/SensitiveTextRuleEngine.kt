@@ -14,6 +14,8 @@ import kotlin.math.min
  */
 object SensitiveTextRuleEngine {
 
+    const val CUSTOM_KEYWORD_LABEL = "Custom Keyword"
+
     private data class RuleSpec(
         val label: String,
         val regex: Regex,
@@ -100,7 +102,8 @@ object SensitiveTextRuleEngine {
     fun extractFromOcr(
         ocrText: Text,
         imageWidth: Int,
-        imageHeight: Int
+        imageHeight: Int,
+        customKeywords: List<String> = emptyList()
     ): List<RedactionItem> {
         if (imageWidth <= 0 || imageHeight <= 0) return emptyList()
 
@@ -108,6 +111,14 @@ object SensitiveTextRuleEngine {
         val statusBarCutoffY = imageHeight * 0.036f
         val padX = max(4f, imageWidth * 0.004f)
         val padY = max(3f, imageHeight * 0.002f)
+
+        val normalizedKeywords = customKeywords
+            .asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
+            .sortedByDescending { it.length }
+            .toList()
 
         val results = mutableListOf<RedactionItem>()
         var seq = 1
@@ -118,6 +129,39 @@ object SensitiveTextRuleEngine {
                 if (lineBox.bottom <= statusBarCutoffY) continue
 
                 val lineText = line.text
+                if (lineText.isEmpty()) continue
+
+                // Highest priority: user-defined always-hide keywords (runs on short lines too)
+                for (keyword in normalizedKeywords) {
+                    var searchFrom = 0
+                    while (searchFrom <= lineText.length - keyword.length) {
+                        val matchStart = lineText.indexOf(keyword, startIndex = searchFrom, ignoreCase = true)
+                        if (matchStart < 0) break
+                        val matchEnd = matchStart + keyword.length - 1
+                        val rect = resolveSubRangeRect(
+                            line = line,
+                            startIdx = matchStart,
+                            endIdx = matchEnd,
+                            imageWidth = imageWidth,
+                            imageHeight = imageHeight,
+                            padX = padX,
+                            padY = padY
+                        )
+                        if (rect != null) {
+                            results.add(
+                                RedactionItem(
+                                    id = "auto_ocr_${seq++}",
+                                    bounds = rect,
+                                    label = CUSTOM_KEYWORD_LABEL,
+                                    source = RedactionSource.AUTO_REGEX,
+                                    isEnabled = true
+                                )
+                            )
+                        }
+                        searchFrom = matchEnd + 1
+                    }
+                }
+
                 if (lineText.length < 5) continue
 
                 for (rule in RULES) {
