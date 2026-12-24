@@ -37,9 +37,12 @@ captures/
 # Kotlin
 .kotlin/
 
-# Keystore files
+# Keystore files & local signing credentials
 *.jks
 *.keystore
+signing/
+keystore.properties
+*signing-credentials*
 
 # Logs & profiling
 *.log
