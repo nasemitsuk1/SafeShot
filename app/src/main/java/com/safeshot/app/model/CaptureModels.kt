@@ -43,7 +43,9 @@ data class CaptureResult(
     val tiles: List<CaptureTile> = emptyList(),
     val isLongCapture: Boolean = false,
     val screenCount: Int = 1,
-    val reachedScrollEnd: Boolean = false
+    val reachedScrollEnd: Boolean = false,
+    val skipTransitionAnimation: Boolean = false,
+    val preservedDarkTheme: Boolean? = null
 ) {
     val effectiveTiles: List<CaptureTile>
         get() = when {

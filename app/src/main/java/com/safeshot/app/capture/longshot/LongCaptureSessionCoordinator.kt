@@ -109,7 +109,7 @@ class LongCaptureSessionCoordinator(
             packageName != "com.android.systemui" &&
             !isStepBusy.get()
         ) {
-            requestFinish(reachedEnd = false, toastMessage = null)
+            requestFinish(reachedEnd = false, allowResume = false, toastMessage = null)
         }
     }
 
@@ -138,12 +138,14 @@ class LongCaptureSessionCoordinator(
         sessionStartElapsedMs = SystemClock.elapsedRealtime()
 
         val resume = lastResumableSession?.takeIf { it.capturedAtMillis == request.capturedAtMillis }
-        val activeStitcher = if (resume != null && !resume.snapshot.lastFullFrame.isRecycled) {
+        val isResumingSession = resume != null && !resume.snapshot.lastFullFrame.isRecycled
+        val activeStitcher = if (isResumingSession) {
+            val res = resume!!
             LongScreenshotStitcher(
-                existingTiles = resume.snapshot.bodyTiles,
-                lastFullScreenFrame = resume.snapshot.lastFullFrame,
-                lastBodyEndPx = resume.snapshot.lastBodyEndInLastFrame,
-                existingScreenCount = resume.snapshot.screenCount
+                existingTiles = res.snapshot.bodyTiles,
+                lastFullScreenFrame = res.snapshot.lastFullFrame,
+                lastBodyEndPx = res.snapshot.lastBodyEndInLastFrame,
+                existingScreenCount = res.snapshot.screenCount
             )
         } else {
             LongScreenshotStitcher(initialFrame = request.initialTiles.first().bitmap)
@@ -154,8 +156,8 @@ class LongCaptureSessionCoordinator(
             context = service,
             isDarkTheme = request.isDarkTheme,
             onScrollNextClicked = { triggerNextScrollStep() },
-            onFinishClicked = { requestFinish(reachedEnd = false, toastMessage = null) },
-            onCountdownExpired = { requestFinish(reachedEnd = false, toastMessage = null) }
+            onFinishClicked = { requestFinish(reachedEnd = false, allowResume = true, toastMessage = null) },
+            onCountdownExpired = { requestFinish(reachedEnd = false, allowResume = true, toastMessage = null) }
         )
         overlay = overlayCtrl
 
@@ -199,12 +201,46 @@ class LongCaptureSessionCoordinator(
                     accumulatedItems = firstScan.mergedItems.toMutableList()
                 }
 
+                // When resuming an existing long capture, verify the underlying app is still at the
+                // last stitched viewport BEFORE dispatching any scroll gesture.
+                if (isResumingSession) {
+                    overlayCtrl.setBusyLocked("校验页面位置…")
+                    val remainingCooldown = getRemainingCooldownMs()
+                    if (remainingCooldown > OVERLAY_HIDE_SHUTTER_MS) {
+                        delay(remainingCooldown - OVERLAY_HIDE_SHUTTER_MS)
+                    }
+                    overlayCtrl.setOverlayVisibleForCapture(false)
+                    delay(OVERLAY_HIDE_SHUTTER_MS)
+                    val verifyFrame = captureFrameBitmap()
+                    overlayCtrl.setOverlayVisibleForCapture(true)
+
+                    val matches = verifyFrame != null && !verifyFrame.isRecycled &&
+                        withContext(Dispatchers.Default) {
+                            activeStitcher.matchesCurrentViewport(verifyFrame)
+                        }
+                    if (verifyFrame != null && !verifyFrame.isRecycled) {
+                        verifyFrame.recycle()
+                    }
+                    if (!matches) {
+                        finishAndOpenEditor(
+                            reachedEnd = false,
+                            allowResume = false,
+                            toastMessage = "原页面位置已变动，已保留当前长截图"
+                        )
+                        return@launch
+                    }
+                }
+
                 // Immediately scroll & capture the next screen (one tap in Editor = scroll right away)
                 executeSingleScrollStep()
             } catch (_: CancellationException) {
                 if (!isFinalizing.get()) cleanupInternal()
             } catch (_: Throwable) {
-                finishAndOpenEditor(reachedEnd = false, toastMessage = "长截图发生异常，已保留当前画面")
+                finishAndOpenEditor(
+                    reachedEnd = false,
+                    allowResume = false,
+                    toastMessage = "长截图发生异常，已保留当前画面"
+                )
             }
         }
     }
@@ -219,7 +255,11 @@ class LongCaptureSessionCoordinator(
             } catch (_: CancellationException) {
                 if (!isFinalizing.get()) cleanupInternal()
             } catch (_: Throwable) {
-                finishAndOpenEditor(reachedEnd = false, toastMessage = "拼接中断，已保留已截内容")
+                finishAndOpenEditor(
+                    reachedEnd = false,
+                    allowResume = false,
+                    toastMessage = "拼接中断，已保留已截内容"
+                )
             }
         }
     }
@@ -249,7 +289,7 @@ class LongCaptureSessionCoordinator(
         overlayCtrl.setPassThroughTouches(false)
 
         if (!scrolled) {
-            finishAndOpenEditor(reachedEnd = true, toastMessage = "当前页面无法继续滚动")
+            finishAndOpenEditor(reachedEnd = true, allowResume = false, toastMessage = "当前页面无法继续滚动")
             return
         }
 
@@ -263,7 +303,11 @@ class LongCaptureSessionCoordinator(
         overlayCtrl.setOverlayVisibleForCapture(true)
 
         if (nextFrame == null || nextFrame.isRecycled) {
-            finishAndOpenEditor(reachedEnd = false, toastMessage = "截屏受限，已保留前面 ${activeStitcher.screenCount} 屏")
+            finishAndOpenEditor(
+                reachedEnd = false,
+                allowResume = false,
+                toastMessage = "截屏受限，已保留前面 ${activeStitcher.screenCount} 屏"
+            )
             return
         }
 
@@ -279,17 +323,18 @@ class LongCaptureSessionCoordinator(
         when (outcome) {
             is AppendFrameOutcome.ReachedBottom -> {
                 if (!nextFrame.isRecycled) nextFrame.recycle()
-                finishAndOpenEditor(reachedEnd = true, toastMessage = "已滑到底部")
+                finishAndOpenEditor(reachedEnd = true, allowResume = false, toastMessage = "已滑到底部")
             }
             is AppendFrameOutcome.Mismatch -> {
                 if (!nextFrame.isRecycled) nextFrame.recycle()
                 finishAndOpenEditor(
                     reachedEnd = false,
+                    allowResume = false,
                     toastMessage = "画面变动过大，已保留前 ${outcome.screenCount} 屏"
                 )
             }
             is AppendFrameOutcome.Appended -> {
-                if (outcome.trimmedFirstFrameBottomPx > 0) {
+                if (outcome.trimmedPrevBottomPx > 0) {
                     val bodyBeforeNew = outcome.newTile.topPx
                     accumulatedItems = IncrementalPrivacyScanner
                         .trimItemsBelowY(accumulatedItems, bodyBeforeNew)
@@ -315,6 +360,7 @@ class LongCaptureSessionCoordinator(
                 if (outcome.hitLimit) {
                     finishAndOpenEditor(
                         reachedEnd = true,
+                        allowResume = false,
                         toastMessage = "已达长截图上限（${outcome.screenCount} 屏）"
                     )
                     return
@@ -360,17 +406,25 @@ class LongCaptureSessionCoordinator(
         }
     }
 
-    private fun requestFinish(reachedEnd: Boolean, toastMessage: String?) {
+    private fun requestFinish(reachedEnd: Boolean, allowResume: Boolean, toastMessage: String?) {
         if (!isSessionActive.get()) return
         if (!isFinalizing.compareAndSet(false, true)) return
         val inFlight = activeJob
         activeJob = scope.launch {
             inFlight?.cancelAndJoin()
-            finishAndOpenEditor(reachedEnd = reachedEnd, toastMessage = toastMessage)
+            finishAndOpenEditor(
+                reachedEnd = reachedEnd,
+                allowResume = allowResume,
+                toastMessage = toastMessage
+            )
         }
     }
 
-    private suspend fun finishAndOpenEditor(reachedEnd: Boolean, toastMessage: String?) {
+    private suspend fun finishAndOpenEditor(
+        reachedEnd: Boolean,
+        allowResume: Boolean,
+        toastMessage: String?
+    ) {
         isFinalizing.set(true)
         val activeStitcher = stitcher
         val req = currentRequest
@@ -402,7 +456,8 @@ class LongCaptureSessionCoordinator(
 
         val completedAt = System.currentTimeMillis()
         val isMultiScreen = activeStitcher.screenCount > 1 || finalTiles.size > 1
-        val canResumeLater = !reachedEnd &&
+        val canResumeLater = allowResume &&
+            !reachedEnd &&
             activeStitcher.screenCount < LongScreenshotStitcher.DEFAULT_MAX_SCREENS &&
             activeStitcher.estimatedTotalHeightPx < LongScreenshotStitcher.DEFAULT_MAX_TOTAL_HEIGHT_PX
 
@@ -430,19 +485,21 @@ class LongCaptureSessionCoordinator(
             tiles = finalTiles,
             isLongCapture = isMultiScreen,
             screenCount = activeStitcher.screenCount,
-            reachedScrollEnd = reachedEnd || !canResumeLater
+            reachedScrollEnd = reachedEnd || !canResumeLater,
+            skipTransitionAnimation = true,
+            preservedDarkTheme = req.isDarkTheme
         )
 
         CaptureSessionStore.update(result, service.applicationContext, persistToDisk = true)
 
         cleanupInternal()
 
-        if (!toastMessage.isNullOrBlank()) {
-            mainHandler.post {
-                Toast.makeText(service, toastMessage, Toast.LENGTH_SHORT).show()
-            }
-        }
         onLaunchEditor()
+        if (!toastMessage.isNullOrBlank()) {
+            mainHandler.postDelayed({
+                Toast.makeText(service, toastMessage, Toast.LENGTH_SHORT).show()
+            }, 180L)
+        }
     }
 
     fun cancelAll() {
@@ -479,9 +536,9 @@ class LongCaptureSessionCoordinator(
     companion object {
         private const val EDITOR_DISMISS_WAIT_MAX_MS = 450L
         private const val POST_RESUME_SETTLE_MS = 120L
-        private const val MIN_SETTLE_WAIT_MS = 240L
-        private const val MAX_SETTLE_WAIT_MS = 580L
-        private const val CONTENT_QUIET_DEBOUNCE_MS = 210L
+        private const val MIN_SETTLE_WAIT_MS = 220L
+        private const val MAX_SETTLE_WAIT_MS = 650L
+        private const val CONTENT_QUIET_DEBOUNCE_MS = 220L
         private const val OVERLAY_HIDE_SHUTTER_MS = 55L
     }
 }

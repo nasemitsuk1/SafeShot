@@ -18,7 +18,7 @@ sealed class AppendFrameOutcome {
         val totalBodyHeightPx: Int,
         val estimatedTotalHeightPx: Int,
         val screenCount: Int,
-        val trimmedFirstFrameBottomPx: Int,
+        val trimmedPrevBottomPx: Int,
         val hitLimit: Boolean
     ) : AppendFrameOutcome()
 
@@ -93,6 +93,14 @@ class LongScreenshotStitcher(
         totalBodyHeightPx = bodyTiles.maxOfOrNull { it.bottomPx } ?: lastFullScreenFrame.height
     }
 
+    fun matchesCurrentViewport(candidateFrame: Bitmap): Boolean {
+        if (candidateFrame.isRecycled || candidateFrame.width != imageWidth || candidateFrame.height <= 0) {
+            return false
+        }
+        val candidateGray = extractGrayFrame(candidateFrame)
+        return LongStitchAlgorithm.isSameViewport(lastGray, candidateGray)
+    }
+
     fun appendFrame(
         nextFrame: Bitmap,
         scrollableBoundsHint: Rect? = null
@@ -131,26 +139,49 @@ class LongScreenshotStitcher(
                 val shiftPx = (decision.shiftRows * yScale).roundToInt()
                     .coerceAtLeast(1)
 
-                var trimmedFirstFooterPx = 0
+                val contentBottomPx = (nextFrame.height - fixedBottomPx).coerceIn(fixedTopPx + 16, nextFrame.height)
+                val seamPxInPrev = if (decision.seamRowInPrev > 0) {
+                    (decision.seamRowInPrev * yScale).roundToInt()
+                        .coerceIn(fixedTopPx + shiftPx, contentBottomPx)
+                } else {
+                    contentBottomPx
+                }
+
+                var trimmedPrevBottomPx = 0
                 if (!hasSplitFirstFrameFooter) {
                     hasSplitFirstFrameFooter = true
-                    val bodyEnd0 = (lastFullFrame.height - fixedBottomPx).coerceIn(
-                        (lastFullFrame.height * 0.40f).roundToInt(),
+                    val targetBodyEnd0 = min(lastFullFrame.height - fixedBottomPx, seamPxInPrev).coerceIn(
+                        (lastFullFrame.height * 0.35f).roundToInt(),
                         lastFullFrame.height
                     )
-                    if (bodyEnd0 < lastFullFrame.height && bodyTiles.size == 1) {
+                    if (targetBodyEnd0 < lastFullFrame.height && bodyTiles.size == 1) {
                         val orig0 = bodyTiles[0].bitmap
-                        val cropped0 = Bitmap.createBitmap(orig0, 0, 0, orig0.width, bodyEnd0)
+                        val cropped0 = Bitmap.createBitmap(orig0, 0, 0, orig0.width, targetBodyEnd0)
                         bodyTiles[0] = CaptureTile(bitmap = cropped0, topPx = 0)
-                        totalBodyHeightPx = bodyEnd0
-                        lastBodyEndInLastFrame = bodyEnd0
-                        trimmedFirstFooterPx = lastFullFrame.height - bodyEnd0
+                        totalBodyHeightPx = targetBodyEnd0
+                        lastBodyEndInLastFrame = targetBodyEnd0
+                        trimmedPrevBottomPx = lastFullFrame.height - targetBodyEnd0
+                    }
+                } else if (seamPxInPrev < lastBodyEndInLastFrame && bodyTiles.isNotEmpty()) {
+                    val trimTail = lastBodyEndInLastFrame - seamPxInPrev
+                    val lastTile = bodyTiles.last()
+                    if (trimTail > 0 && lastTile.height - trimTail >= 24) {
+                        val croppedTail = Bitmap.createBitmap(
+                            lastTile.bitmap,
+                            0,
+                            0,
+                            lastTile.width,
+                            lastTile.height - trimTail
+                        )
+                        bodyTiles[bodyTiles.lastIndex] = CaptureTile(bitmap = croppedTail, topPx = lastTile.topPx)
+                        totalBodyHeightPx -= trimTail
+                        lastBodyEndInLastFrame -= trimTail
+                        trimmedPrevBottomPx = trimTail
                     }
                 }
 
                 // Exact pixel-accurate seam formula:
                 // Row `lastBodyEndInLastFrame` in prev corresponds to `currNewStartY` in curr.
-                val contentBottomPx = (nextFrame.height - fixedBottomPx).coerceIn(fixedTopPx + 16, nextFrame.height)
                 val currNewStartY = (lastBodyEndInLastFrame - shiftPx).coerceIn(fixedTopPx, contentBottomPx)
                 val availableNewH = contentBottomPx - currNewStartY
                 if (availableNewH < 24) {
@@ -195,7 +226,7 @@ class LongScreenshotStitcher(
                     totalBodyHeightPx = totalBodyHeightPx,
                     estimatedTotalHeightPx = estimatedTotalHeightPx,
                     screenCount = screenCount,
-                    trimmedFirstFrameBottomPx = trimmedFirstFooterPx,
+                    trimmedPrevBottomPx = trimmedPrevBottomPx,
                     hitLimit = hitLimit
                 )
             }

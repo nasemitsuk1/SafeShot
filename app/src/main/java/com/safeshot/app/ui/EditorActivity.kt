@@ -245,28 +245,34 @@ private fun EditorScreen(
     // bottom capsule) + exported PNG stay 100% synchronized even in Alternate / Random modes.
     val systemDarkKey = if (animThemeMode == LumaVeilThemeMode.SYSTEM) systemDark else false
     val sessionIsDark = remember(capture.capturedAtMillis, replayGeneration, animThemeMode, systemDarkKey) {
-        when (animThemeMode) {
-            LumaVeilThemeMode.SYSTEM -> systemDarkKey
-            LumaVeilThemeMode.DARK -> true
-            LumaVeilThemeMode.LIGHT -> false
-            LumaVeilThemeMode.ALTERNATE -> CaptureSettingsStore.consumeNextAlternatingDark(context)
-            LumaVeilThemeMode.RANDOM -> Random.nextBoolean()
+        if (replayGeneration == 0 && capture.preservedDarkTheme != null) {
+            capture.preservedDarkTheme
+        } else {
+            when (animThemeMode) {
+                LumaVeilThemeMode.SYSTEM -> systemDarkKey
+                LumaVeilThemeMode.DARK -> true
+                LumaVeilThemeMode.LIGHT -> false
+                LumaVeilThemeMode.ALTERNATE -> CaptureSettingsStore.consumeNextAlternatingDark(context)
+                LumaVeilThemeMode.RANDOM -> Random.nextBoolean()
+            }
         }
     }
 
-    // Long captures arrive with incremental redactions already complete; skip full-screen LumaVeil
-    // and transition smoothly via EditorCanvas's 400ms scroll-to-top + capsule spring entrance.
-    var isPlayingVeil by remember(capture.capturedAtMillis) { mutableStateOf(animEnabled && !isLongCapture) }
+    // Long captures (and return-from-session aborts) skip full-screen LumaVeil so returning to
+    // the editor feels seamless without flashing black/white.
+    val shouldSkipVeil = isLongCapture || capture.skipTransitionAnimation
+    var isPlayingVeil by remember(capture.capturedAtMillis) { mutableStateOf(animEnabled && !shouldSkipVeil) }
     var isScanning by remember(capture.capturedAtMillis) { mutableStateOf(capture.initialDocument == null) }
     // Unpause RedactionMistOverlay right when Phase 2 starts (via onPhase2Start) so Phase 1 has
     // dedicated GPU bandwidth and live GL mist is already flowing as Phase 2's cutout opens.
-    var mistFlowActive by remember(capture.capturedAtMillis) { mutableStateOf(!animEnabled || isLongCapture) }
+    var mistFlowActive by remember(capture.capturedAtMillis) { mutableStateOf(!animEnabled || shouldSkipVeil) }
     var targetPreviewBitmap by remember(capture.capturedAtMillis) { mutableStateOf<Bitmap?>(null) }
     var detectionCompleted by remember(capture.capturedAtMillis) {
         mutableStateOf(capture.initialDocument != null)
     }
+    val shouldAnimateCapsuleIn = isLongCapture || (animEnabled && !capture.skipTransitionAnimation)
     val capsuleEntrance = remember(capture.capturedAtMillis) {
-        Animatable(if (animEnabled || isLongCapture) 0f else 1f)
+        Animatable(if (shouldAnimateCapsuleIn) 0f else 1f)
     }
 
     // Run offline privacy detection ONCE per capture without ever wiping manual edits or re-running on theme changes.

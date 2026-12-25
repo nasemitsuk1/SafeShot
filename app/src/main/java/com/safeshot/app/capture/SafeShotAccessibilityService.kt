@@ -92,7 +92,8 @@ class SafeShotAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 coordinator.onWindowStateChanged(event.packageName?.toString())
             }
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
                 coordinator.onWindowContentChanged()
             }
         }

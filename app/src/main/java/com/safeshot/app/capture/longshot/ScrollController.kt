@@ -7,7 +7,23 @@ import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
+import kotlin.math.abs
 import kotlin.math.roundToInt
+
+data class ScrollSegment(
+    val startY: Float,
+    val endY: Float,
+    val durationMs: Long
+) {
+    val distancePx: Float get() = abs(startY - endY)
+    val velocityPxPerSec: Float get() = if (durationMs > 0L) distancePx * 1000f / durationMs else 0f
+}
+
+data class ScrollGesturePlan(
+    val swipeX: Float,
+    val segments: List<ScrollSegment>,
+    val totalDistancePx: Float
+)
 
 data class ScrollTargetInfo(
     val bounds: Rect,
@@ -120,12 +136,70 @@ object ScrollTargetLocator {
 }
 
 /**
- * Dispatches a precision-calibrated controlled vertical drag with a brief stationary end-hold
- * so Android's VelocityTracker zeros out fling inertia (yielding crisp frames and ~45-55% overlap).
+ * Dispatches a precision-calibrated ease-out vertical drag followed by a >100ms micro-brake
+ * segment so Android's VelocityTracker flushes fling momentum (yielding crisp frames and ~55% overlap).
  */
 object ControlledScrollDriver {
-    private const val DRAG_DURATION_MS = 340L
-    private const val END_HOLD_DURATION_MS = 75L
+    private const val CRUISE_DURATION_MS = 260L
+    private const val DECEL_DURATION_MS = 150L
+    private const val BRAKE_DURATION_MS = 150L
+    private const val BRAKE_MICRO_MOVE_PX = 2f
+
+    fun buildScrollGesturePlan(
+        targetBounds: Rect,
+        screenW: Int,
+        screenH: Int
+    ): ScrollGesturePlan? = buildScrollGesturePlan(
+        targetLeft = targetBounds.left,
+        targetTop = targetBounds.top,
+        targetRight = targetBounds.right,
+        targetBottom = targetBounds.bottom,
+        screenW = screenW,
+        screenH = screenH
+    )
+
+    fun buildScrollGesturePlan(
+        targetLeft: Int,
+        targetTop: Int,
+        targetRight: Int,
+        targetBottom: Int,
+        screenW: Int,
+        screenH: Int
+    ): ScrollGesturePlan? {
+        if (screenW <= 0 || screenH <= 0) return null
+
+        // Keep swipe comfortably inside target bounds AND safely clear of system edge bars
+        val safeTop = maxOf(targetTop + (screenH * 0.04f).roundToInt(), (screenH * 0.14f).roundToInt())
+        val safeBottom = minOf(targetBottom - (screenH * 0.04f).roundToInt(), (screenH * 0.84f).roundToInt())
+        val usableH = safeBottom - safeTop
+        if (usableH < 160) return null
+
+        // Conservative overlap-preserving distance (~45% scroll, retaining ~55% overlap)
+        val dragDistance = (usableH * 0.50f).coerceIn(screenH * 0.28f, screenH * 0.44f)
+        val centerY = (safeTop + safeBottom) * 0.5f
+        val startY = (centerY + dragDistance * 0.5f).coerceIn(safeTop.toFloat(), safeBottom.toFloat())
+        val endY = (centerY - dragDistance * 0.5f).coerceIn(safeTop.toFloat(), safeBottom.toFloat())
+        val actualDist = startY - endY
+        if (actualDist < 100f) return null
+
+        // Center horizontally inside the scrollable container (avoiding left/right edge back gestures)
+        val targetCenterX = (targetLeft + targetRight) * 0.5f
+        val swipeX = targetCenterX.coerceIn(screenW * 0.22f, screenW * 0.78f)
+
+        val y1 = startY - actualDist * 0.78f
+        val y2 = (endY + BRAKE_MICRO_MOVE_PX).coerceAtMost(y1 - 4f)
+
+        val segments = listOf(
+            ScrollSegment(startY = startY, endY = y1, durationMs = CRUISE_DURATION_MS),
+            ScrollSegment(startY = y1, endY = y2, durationMs = DECEL_DURATION_MS),
+            ScrollSegment(startY = y2, endY = endY, durationMs = BRAKE_DURATION_MS)
+        )
+        return ScrollGesturePlan(
+            swipeX = swipeX,
+            segments = segments,
+            totalDistancePx = actualDist
+        )
+    }
 
     suspend fun performControlledScrollDown(
         service: AccessibilityService,
@@ -133,48 +207,25 @@ object ControlledScrollDriver {
         screenW: Int,
         screenH: Int
     ): Boolean {
-        if (screenW <= 0 || screenH <= 0) return false
+        val plan = buildScrollGesturePlan(targetBounds, screenW, screenH) ?: return false
+        var prevStroke: GestureDescription.StrokeDescription? = null
 
-        // Keep swipe comfortably inside target bounds AND safely clear of system edge bars
-        val safeTop = maxOf(targetBounds.top + (screenH * 0.04f).roundToInt(), (screenH * 0.14f).roundToInt())
-        val safeBottom = minOf(targetBounds.bottom - (screenH * 0.04f).roundToInt(), (screenH * 0.84f).roundToInt())
-        val usableH = safeBottom - safeTop
-        if (usableH < 160) return false
-
-        // Target ~48% of the visible scrollable height so consecutive frames retain ~45-52% overlap
-        val dragDistance = (usableH * 0.56f).coerceIn(screenH * 0.30f, screenH * 0.52f)
-        val centerY = (safeTop + safeBottom) * 0.5f
-        val startY = (centerY + dragDistance * 0.5f).coerceIn(safeTop.toFloat(), safeBottom.toFloat())
-        val endY = (centerY - dragDistance * 0.5f).coerceIn(safeTop.toFloat(), safeBottom.toFloat())
-        if (startY - endY < 100f) return false
-
-        // Center horizontally inside the scrollable container (avoiding left/right edge back gestures)
-        val swipeX = targetBounds.centerX().toFloat().coerceIn(screenW * 0.22f, screenW * 0.78f)
-
-        val movePath = Path().apply {
-            moveTo(swipeX, startY)
-            lineTo(swipeX, endY)
+        for ((index, seg) in plan.segments.withIndex()) {
+            val willContinue = index < plan.segments.lastIndex
+            val path = Path().apply {
+                moveTo(plan.swipeX, seg.startY)
+                lineTo(plan.swipeX, seg.endY)
+            }
+            val stroke = if (prevStroke == null) {
+                GestureDescription.StrokeDescription(path, 0L, seg.durationMs, willContinue)
+            } else {
+                prevStroke.continueStroke(path, 0L, seg.durationMs, willContinue)
+            }
+            val ok = dispatchSingleStroke(service, stroke)
+            if (!ok) return false
+            prevStroke = stroke
         }
-        val moveStroke = GestureDescription.StrokeDescription(
-            movePath,
-            0L,
-            DRAG_DURATION_MS,
-            true // keep finger down into stationary brake stroke
-        )
-        val holdPath = Path().apply {
-            moveTo(swipeX, endY)
-            lineTo(swipeX, endY)
-        }
-        val holdStroke = moveStroke.continueStroke(
-            holdPath,
-            0L,
-            END_HOLD_DURATION_MS,
-            false
-        )
-
-        val firstSuccess = dispatchSingleStroke(service, moveStroke)
-        if (!firstSuccess) return false
-        return dispatchSingleStroke(service, holdStroke)
+        return true
     }
 
     private suspend fun dispatchSingleStroke(

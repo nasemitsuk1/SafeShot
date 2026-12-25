@@ -1,6 +1,7 @@
 package com.safeshot.app.capture.longshot
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -168,5 +169,204 @@ class LongStitchAlgorithmTest {
             assertEquals("Shift mismatch at offset=$offset", expectedShift.toDouble(), aligned.shiftRows.toDouble(), 1.5)
             prev = curr
         }
+    }
+
+    private fun buildDarkArticleDocument(width: Int, totalHeight: Int, seed: Int = 101): ByteArray {
+        val rng = Random(seed)
+        val doc = ByteArray(width * totalHeight) { 10.toByte() } // OLED dark background
+        var y = 12
+        var lineIdx = 0
+        while (y + 12 < totalHeight) {
+            val lineH = 4
+            val left = 10 + (lineIdx % 3) * 2
+            val right = width - 12 - rng.nextInt(32)
+            for (row in y until minOf(totalHeight, y + lineH)) {
+                val base = row * width
+                for (x in left until right) {
+                    if ((x + lineIdx * 5 + row) % 5 != 0) {
+                        doc[base + x] = 240.toByte()
+                    }
+                }
+            }
+            val paragraphBreak = if (lineIdx % 6 == 5) 14 else 6
+            y += lineH + paragraphBreak
+            lineIdx++
+        }
+        return doc
+    }
+
+    private fun renderDarkViewportFrame(
+        doc: ByteArray,
+        width: Int,
+        frameHeight: Int,
+        fixedTop: Int,
+        fixedBottom: Int,
+        scrollOffset: Int,
+        disappearingOverlayRange: IntRange? = null,
+        floatingBackButton: Boolean = false
+    ): GrayFrame {
+        val out = ByteArray(width * frameHeight)
+        val contentH = frameHeight - fixedTop - fixedBottom
+
+        // Fixed dark top status/header bar
+        for (y in 0 until fixedTop) {
+            val base = y * width
+            for (x in 0 until width) {
+                out[base + x] = if (y in 8..16 && x in 24..64) 220.toByte() else 14.toByte()
+            }
+        }
+
+        // Scrollable dark article body
+        for (r in 0 until contentH) {
+            val dstBase = (fixedTop + r) * width
+            val srcBase = (scrollOffset + r) * width
+            System.arraycopy(doc, srcBase, out, dstBase, width)
+        }
+
+        // Optional static floating top-left back icon overlapping the scrollable area
+        if (floatingBackButton) {
+            for (y in (fixedTop + 4) until minOf(frameHeight - fixedBottom, fixedTop + 20)) {
+                val base = y * width
+                for (x in 6 until 22) {
+                    out[base + x] = if (x in 10..18 && y in (fixedTop + 9)..(fixedTop + 15)) 235.toByte() else 28.toByte()
+                }
+            }
+        }
+
+        // Optional disappearing high-contrast card/pill present only in `prev`
+        if (disappearingOverlayRange != null) {
+            for (y in disappearingOverlayRange) {
+                if (y !in fixedTop until (frameHeight - fixedBottom)) continue
+                val base = y * width
+                for (x in 10 until (width - 10)) {
+                    val isInnerText = (y - disappearingOverlayRange.first) in 8..16 && x in 22 until (width - 24)
+                    out[base + x] = if (isInnerText && x % 3 != 0) 24.toByte() else 242.toByte()
+                }
+            }
+        }
+
+        // Fixed dark bottom bar
+        for (y in (frameHeight - fixedBottom) until frameHeight) {
+            val base = y * width
+            for (x in 0 until width) {
+                out[base + x] = if (y in (frameHeight - 24)..(frameHeight - 16) && x in 20..(width - 20)) {
+                    180.toByte()
+                } else {
+                    18.toByte()
+                }
+            }
+        }
+
+        return GrayFrame(width = width, height = frameHeight, luma = out)
+    }
+
+    @Test
+    fun alignFrames_handlesDisappearingBottomOverlayAndRaisesSeam() {
+        val w = 128
+        val h = 600
+        val fixedTop = 52
+        val fixedBottom = 42
+        val trueShift = 185
+        val overlayTopRow = h - fixedBottom - 70 // bottom ~11.7% above fixedBottom
+        val doc = buildDarkArticleDocument(w, totalHeight = 2000, seed = 101)
+
+        val prev = renderDarkViewportFrame(
+            doc = doc,
+            width = w,
+            frameHeight = h,
+            fixedTop = fixedTop,
+            fixedBottom = fixedBottom,
+            scrollOffset = 0,
+            disappearingOverlayRange = overlayTopRow until (h - fixedBottom),
+            floatingBackButton = true
+        )
+        val curr = renderDarkViewportFrame(
+            doc = doc,
+            width = w,
+            frameHeight = h,
+            fixedTop = fixedTop,
+            fixedBottom = fixedBottom,
+            scrollOffset = trueShift,
+            disappearingOverlayRange = null,
+            floatingBackButton = true
+        )
+
+        val decision = LongStitchAlgorithm.alignFrames(prev, curr)
+        assertTrue("Expected Aligned despite disappearing overlay, got $decision", decision is StitchDecision.Aligned)
+        val aligned = decision as StitchDecision.Aligned
+        assertTrue("Expected shift near $trueShift, got ${aligned.shiftRows}", abs(aligned.shiftRows - trueShift) <= 2)
+        assertTrue(
+            "Expected seam (${aligned.seamRowInPrev}) placed at or above disappearing overlay ($overlayTopRow)",
+            aligned.seamRowInPrev in (fixedTop + aligned.shiftRows + 1)..overlayTopRow
+        )
+    }
+
+    @Test
+    fun alignFrames_handlesFloatingPillWithGapBelowAndRaisesSeamAbovePill() {
+        val w = 128
+        val h = 600
+        val fixedTop = 50
+        val fixedBottom = 48
+        val trueShift = 180
+        val pillTop = (h * 0.76f).toInt() // 456
+        val pillBottom = (h * 0.84f).toInt() // 504 (leaving clean rows 504..552 below it)
+        val doc = buildDarkArticleDocument(w, totalHeight = 2000, seed = 202)
+
+        val prev = renderDarkViewportFrame(
+            doc = doc,
+            width = w,
+            frameHeight = h,
+            fixedTop = fixedTop,
+            fixedBottom = fixedBottom,
+            scrollOffset = 0,
+            disappearingOverlayRange = pillTop until pillBottom
+        )
+        val curr = renderDarkViewportFrame(
+            doc = doc,
+            width = w,
+            frameHeight = h,
+            fixedTop = fixedTop,
+            fixedBottom = fixedBottom,
+            scrollOffset = trueShift,
+            disappearingOverlayRange = null
+        )
+
+        val decision = LongStitchAlgorithm.alignFrames(prev, curr)
+        assertTrue("Expected Aligned despite floating pill, got $decision", decision is StitchDecision.Aligned)
+        val aligned = decision as StitchDecision.Aligned
+        assertTrue("Expected shift near $trueShift, got ${aligned.shiftRows}", abs(aligned.shiftRows - trueShift) <= 2)
+        assertTrue(
+            "Expected seam (${aligned.seamRowInPrev}) raised above floating pill ($pillTop), not fooled by clean gap below",
+            aligned.seamRowInPrev in (fixedTop + aligned.shiftRows + 1)..pillTop
+        )
+    }
+
+    @Test
+    fun alignFrames_rejectsUnrelatedDarkModePageJump() {
+        val w = 128
+        val h = 600
+        val docA = buildDarkArticleDocument(w, totalHeight = 1400, seed = 101)
+        val docB = buildDarkArticleDocument(w, totalHeight = 1400, seed = 777)
+
+        val prev = renderDarkViewportFrame(docA, w, h, fixedTop = 48, fixedBottom = 48, scrollOffset = 0)
+        val curr = renderDarkViewportFrame(docB, w, h, fixedTop = 48, fixedBottom = 48, scrollOffset = 180)
+
+        val decision = LongStitchAlgorithm.alignFrames(prev, curr)
+        assertTrue("Expected Mismatch for unrelated dark-mode pages, got $decision", decision is StitchDecision.Mismatch)
+    }
+
+    @Test
+    fun isSameViewport_distinguishesStaticScreenFromScrolledScreen() {
+        val w = 128
+        val h = 600
+        val doc = buildSyntheticLongDocument(w, totalHeight = 1600, seed = 33)
+        val prev = renderViewportFrame(doc, w, h, fixedTop = 50, fixedBottom = 50, scrollOffset = 120)
+        val sameWithClockJitter = renderViewportFrame(
+            doc, w, h, fixedTop = 50, fixedBottom = 50, scrollOffset = 120, statusClockJitter = true
+        )
+        val scrolled = renderViewportFrame(doc, w, h, fixedTop = 50, fixedBottom = 50, scrollOffset = 300)
+
+        assertTrue(LongStitchAlgorithm.isSameViewport(prev, sameWithClockJitter))
+        assertFalse(LongStitchAlgorithm.isSameViewport(prev, scrolled))
     }
 }
