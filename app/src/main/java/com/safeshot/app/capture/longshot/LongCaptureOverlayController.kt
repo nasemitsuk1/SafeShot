@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -15,7 +16,10 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -25,6 +29,11 @@ import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -46,7 +55,8 @@ class LongCaptureOverlayController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
-    private var rootContainer: LinearLayout? = null
+    private var rootContainer: FrameLayout? = null
+    private var contentContainer: LinearLayout? = null
     private var windowParams: WindowManager.LayoutParams? = null
     private var previewView: MiniPreviewStripView? = null
     private var titleText: TextView? = null
@@ -54,148 +64,183 @@ class LongCaptureOverlayController(
     private var scrollButton: ScrollStepButtonView? = null
     private var finishButton: FinishCheckButtonView? = null
 
+    @Volatile
     private var isAttached = false
+
+    @Volatile
     private var isBusyLocked = true
 
-    fun show(initialPreview: Bitmap?, screenCount: Int, maxScreens: Int, maskedCount: Int) {
-        runOnMain {
-            if (isAttached) return@runOnMain
+    fun show(initialPreview: Bitmap?, screenCount: Int, maxScreens: Int, maskedCount: Int): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return showOnMain(initialPreview, screenCount, maxScreens, maskedCount)
+        }
+        mainHandler.post {
+            showOnMain(initialPreview, screenCount, maxScreens, maskedCount)
+        }
+        return true
+    }
 
-            val d = context.resources.displayMetrics.density
-            fun dp(v: Float): Int = (v * d).roundToInt()
+    private fun showOnMain(
+        initialPreview: Bitmap?,
+        screenCount: Int,
+        maxScreens: Int,
+        maskedCount: Int
+    ): Boolean {
+        if (isAttached) return true
 
-            val container = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                clipChildren = false
-                clipToPadding = false
-                setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+        val d = context.resources.displayMetrics.density
+        fun dp(v: Float): Int = (v * d).roundToInt()
+
+        val rootWrapper = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+        }
+
+        // 1. Compact live growing mini-preview strip card
+        val preview = MiniPreviewStripView(context, isDarkTheme).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(54f), dp(96f)).apply {
+                marginEnd = dp(10f)
             }
+            elevation = dp(8f).toFloat()
+        }
+        initialPreview?.let { preview.updatePreviewBitmap(it, animateSweep = false) }
+        container.addView(preview)
 
-            // 1. Compact live growing mini-preview strip card
-            val preview = MiniPreviewStripView(context, isDarkTheme).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(54f), dp(96f)).apply {
-                    marginEnd = dp(10f)
-                }
-                elevation = dp(8f).toFloat()
-            }
-            initialPreview?.let { preview.updatePreviewBitmap(it, animateSweep = false) }
-            container.addView(preview)
+        // 2. Frosted One UI floating control pill
+        val surfaceBg = if (isDarkTheme) 0xEB23252A.toInt() else 0xF2F7F8FA.toInt()
+        val borderColor = if (isDarkTheme) 0x26FFFFFF else 0x220F172A
+        val textPrimary = if (isDarkTheme) Color.WHITE else 0xFF181A1F.toInt()
+        val textSecondary = if (isDarkTheme) 0xFFB5BDCB.toInt() else 0xFF5D6675.toInt()
 
-            // 2. Frosted One UI floating control pill
-            val surfaceBg = if (isDarkTheme) 0xEB23252A.toInt() else 0xF2F7F8FA.toInt()
-            val borderColor = if (isDarkTheme) 0x26FFFFFF else 0x220F172A
-            val textPrimary = if (isDarkTheme) Color.WHITE else 0xFF181A1F.toInt()
-            val textSecondary = if (isDarkTheme) 0xFFB5BDCB.toInt() else 0xFF5D6675.toInt()
+        val pillBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(999f).toFloat()
+            setColor(surfaceBg)
+            setStroke(maxOf(1, dp(1f)), borderColor)
+        }
 
-            val pillBg = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(999f).toFloat()
-                setColor(surfaceBg)
-                setStroke(maxOf(1, dp(1f)), borderColor)
-            }
+        val pill = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillBg
+            elevation = dp(10f).toFloat()
+            setPadding(dp(16f), dp(8f), dp(10f), dp(8f))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
 
-            val pill = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = pillBg
-                elevation = dp(10f).toFloat()
-                setPadding(dp(16f), dp(8f), dp(10f), dp(8f))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            }
-
-            val labelColumn = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    marginEnd = dp(12f)
-                }
-            }
-
-            val title = TextView(context).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                setTextColor(textPrimary)
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                text = "第 $screenCount/$maxScreens 屏"
-            }
-            val sub = TextView(context).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setTextColor(textSecondary)
-                text = "滚动截屏中…"
-            }
-            labelColumn.addView(title)
-            labelColumn.addView(sub)
-            pill.addView(labelColumn)
-
-            // Step scroll button with busy gray-out lock + 3s countdown ring
-            val stepBtn = ScrollStepButtonView(
-                context = context,
-                isDarkTheme = isDarkTheme,
-                onCountdownFinished = {
-                    if (!isBusyLocked) {
-                        onCountdownExpired()
-                    }
-                }
+        val labelColumn = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(46f), dp(46f)).apply {
-                    marginEnd = dp(8f)
+                marginEnd = dp(12f)
+            }
+        }
+
+        val title = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(textPrimary)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            text = "第 $screenCount/$maxScreens 屏"
+        }
+        val sub = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(textSecondary)
+            text = "滚动截屏中…"
+        }
+        labelColumn.addView(title)
+        labelColumn.addView(sub)
+        pill.addView(labelColumn)
+
+        // Step scroll button with busy gray-out lock + 3s countdown ring
+        val stepBtn = ScrollStepButtonView(
+            context = context,
+            isDarkTheme = isDarkTheme,
+            onCountdownFinished = {
+                if (!isBusyLocked) {
+                    onCountdownExpired()
                 }
-                contentDescription = "长截图下一屏"
-                setOnClickListener {
-                    if (!isBusyLocked) {
-                        setBusyLocked(statusHint = "滚动拼接中…")
-                        onScrollNextClicked()
-                    }
+            }
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(46f), dp(46f)).apply {
+                marginEnd = dp(8f)
+            }
+            contentDescription = "长截图下一屏"
+            setOnClickListener {
+                if (!isBusyLocked) {
+                    setBusyLocked(statusHint = "滚动拼接中…")
+                    onScrollNextClicked()
                 }
             }
-            pill.addView(stepBtn)
+        }
+        pill.addView(stepBtn)
 
-            // Finish checkmark button
-            val doneBtn = FinishCheckButtonView(context, isDarkTheme).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(42f), dp(42f))
-                contentDescription = "立即完成长截图"
-                setOnClickListener {
-                    stepBtn.cancelCountdown()
-                    onFinishClicked()
-                }
+        // Finish checkmark button
+        val doneBtn = FinishCheckButtonView(context, isDarkTheme).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(42f), dp(42f))
+            contentDescription = "立即完成长截图"
+            setOnClickListener {
+                stepBtn.cancelCountdown()
+                onFinishClicked()
             }
-            pill.addView(doneBtn)
+        }
+        pill.addView(doneBtn)
 
-            container.addView(pill)
+        container.addView(pill)
+        rootWrapper.addView(
+            container,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
 
-            val navBottomPx = queryNavigationBarBottomPx()
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                y = navBottomPx + dp(14f)
-            }
+        val navBottomPx = queryNavigationBarBottomPx()
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = navBottomPx + dp(14f)
+        }
 
-            try {
-                windowManager.addView(container, params)
-                rootContainer = container
-                windowParams = params
-                previewView = preview
-                titleText = title
-                subtitleText = sub
-                scrollButton = stepBtn
-                finishButton = doneBtn
-                isAttached = true
-                setBusyLocked("滚动截屏中…")
-            } catch (_: Throwable) {
-                isAttached = false
-            }
+        return try {
+            windowManager.addView(rootWrapper, params)
+            rootContainer = rootWrapper
+            contentContainer = container
+            windowParams = params
+            previewView = preview
+            titleText = title
+            subtitleText = sub
+            scrollButton = stepBtn
+            finishButton = doneBtn
+            isAttached = true
+            setBusyLocked("滚动截屏中…")
+            true
+        } catch (t: Throwable) {
+            runCatching { Log.w(LOG_TAG, "Failed to attach long capture overlay", t) }
+            stepBtn.dispose()
+            preview.dispose()
+            rootWrapper.removeAllViews()
+            isAttached = false
+            false
         }
     }
 
@@ -224,7 +269,12 @@ class LongCaptureOverlayController(
         countdownMs: Long = DEFAULT_COUNTDOWN_MS
     ) {
         runOnMain {
-            if (!isAttached) return@runOnMain
+            if (!isAttached) {
+                if (previewBitmap != null && !previewBitmap.isRecycled) {
+                    previewBitmap.recycle()
+                }
+                return@runOnMain
+            }
             isBusyLocked = false
             titleText?.text = "第 $screenCount/$maxScreens 屏"
             subtitleText?.text = when {
@@ -239,12 +289,12 @@ class LongCaptureOverlayController(
     }
 
     /**
-     * Makes the overlay non-touchable during dispatchGesture so it never intercepts swipes,
-     * while keeping the grayed-out button clearly visible to the user.
+     * Makes the overlay non-touchable strictly during dispatchGesture so it never intercepts swipes,
+     * while keeping the finish (✓) button clickable during scans and keeping the grayed-out button visible.
      */
     fun setPassThroughTouches(passThrough: Boolean) {
         runOnMain {
-            val container = rootContainer ?: return@runOnMain
+            val wrapper = rootContainer ?: return@runOnMain
             val params = windowParams ?: return@runOnMain
             if (!isAttached) return@runOnMain
             val nextFlags = if (passThrough) {
@@ -254,35 +304,81 @@ class LongCaptureOverlayController(
             }
             if (nextFlags != params.flags) {
                 params.flags = nextFlags
-                runCatching { windowManager.updateViewLayout(container, params) }
+                runCatching { windowManager.updateViewLayout(wrapper, params) }
             }
         }
     }
 
     /**
-     * Hides the overlay briefly during the `takeScreenshot()` shutter window so the floating bar
-     * is never captured into the stitched screenshot.
+     * Toggles the child content container visibility inside the persistent transparent root
+     * wrapper so WindowManager avoids relayoutWindow surface teardown while hiding cleanly before
+     * `takeScreenshot()`.
      */
     fun setOverlayVisibleForCapture(visible: Boolean) {
         runOnMain {
-            rootContainer?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+            contentContainer?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+            scrollButton?.setOverlayHidden(!visible)
         }
+    }
+
+    /**
+     * Waits for Choreographer frame commit(s) plus a brief SurfaceFlinger latch delay so
+     * visibility/pass-through updates take effect reliably before `takeScreenshot()` or `dispatchGesture()`.
+     */
+    suspend fun awaitVisualSync(frames: Int = 2, extraDelayMs: Long = 16L) {
+        val targetFrames = frames.coerceAtLeast(1)
+        withContext(Dispatchers.Main.immediate) {
+            val choreographer = runCatching { Choreographer.getInstance() }.getOrNull()
+            if (choreographer != null) {
+                repeat(targetFrames) {
+                    suspendCancellableCoroutine<Unit> { cont ->
+                        val cb = Choreographer.FrameCallback {
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+                        cont.invokeOnCancellation {
+                            runCatching { choreographer.removeFrameCallback(cb) }
+                        }
+                        choreographer.postFrameCallback(cb)
+                    }
+                }
+            } else {
+                delay(targetFrames * 16L)
+            }
+            if (extraDelayMs > 0L) {
+                delay(extraDelayMs)
+            }
+        }
+    }
+
+    /**
+     * Returns the vertical bottom region (in px from screen bottom) occupied by the floating bar
+     * plus an 8dp safety margin so scroll gestures avoid starting inside the overlay bounds.
+     */
+    fun estimatedOverlayOccupiedBottomPx(): Int {
+        val d = context.resources.displayMetrics.density
+        val marginPx = (8f * d).roundToInt()
+        val bottomOffset = windowParams?.y ?: (queryNavigationBarBottomPx() + (14f * d).roundToInt())
+        val measuredHeight = contentContainer?.height?.takeIf { it > 0 }
+            ?: rootContainer?.height?.takeIf { it > 0 }
+            ?: (112f * d).roundToInt()
+        return (bottomOffset + measuredHeight + marginPx).coerceAtLeast(0)
     }
 
     fun dismiss() {
         runOnMain {
             scrollButton?.dispose()
             previewView?.dispose()
-            val container = rootContainer
+            val wrapper = rootContainer
             rootContainer = null
+            contentContainer = null
             windowParams = null
             previewView = null
             titleText = null
             subtitleText = null
             scrollButton = null
             finishButton = null
-            if (isAttached && container != null) {
-                runCatching { windowManager.removeViewImmediate(container) }
+            if (isAttached && wrapper != null) {
+                runCatching { windowManager.removeViewImmediate(wrapper) }
             }
             isAttached = false
         }
@@ -307,6 +403,7 @@ class LongCaptureOverlayController(
     }
 
     companion object {
+        private const val LOG_TAG = "SafeShotLongCap"
         const val DEFAULT_COUNTDOWN_MS = 3000L
     }
 }
@@ -339,13 +436,13 @@ private class MiniPreviewStripView(
         color = if (isDarkTheme) 0x55FFFFFF else 0x330F172A
     }
     private val shimmerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shimmerMatrix = Matrix()
+    private var cachedShimmerShader: LinearGradient? = null
+    private var cachedShimmerHalfW: Float = 0f
 
     fun updatePreviewBitmap(newBitmap: Bitmap, animateSweep: Boolean) {
-        val old = previewBitmap
+        // Never recycle old bitmap synchronously here because RenderThread may still read its DisplayList
         previewBitmap = newBitmap
-        if (old != null && old !== newBitmap && !old.isRecycled) {
-            old.recycle()
-        }
         if (animateSweep) {
             sweepAnimator?.cancel()
             sweepProgress = 0f
@@ -367,11 +464,10 @@ private class MiniPreviewStripView(
     fun dispose() {
         sweepAnimator?.cancel()
         sweepAnimator = null
-        val bmp = previewBitmap
         previewBitmap = null
-        if (bmp != null && !bmp.isRecycled) {
-            bmp.recycle()
-        }
+        cachedShimmerShader = null
+        cachedShimmerHalfW = 0f
+        shimmerPaint.shader = null
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -402,19 +498,28 @@ private class MiniPreviewStripView(
             val bandTop = h * 0.45f
             val bandH = h - bandTop
             val centerY = bandTop + bandH * sweepProgress
-            val halfW = bandH * 0.34f
+            val halfW = (bandH * 0.34f).coerceAtLeast(1f)
             val alpha = ((1f - sweepProgress) * 165f).roundToInt().coerceIn(0, 180)
-            val tint = if (isDarkTheme) {
-                Color.argb(alpha, 130, 185, 255)
-            } else {
-                Color.argb(alpha, 255, 255, 255)
+            var shader = cachedShimmerShader
+            if (shader == null || kotlin.math.abs(cachedShimmerHalfW - halfW) > 0.5f) {
+                val baseTint = if (isDarkTheme) {
+                    Color.rgb(130, 185, 255)
+                } else {
+                    Color.WHITE
+                }
+                shader = LinearGradient(
+                    0f, -halfW, 0f, halfW,
+                    intArrayOf(Color.TRANSPARENT, baseTint, Color.TRANSPARENT),
+                    floatArrayOf(0f, 0.5f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                cachedShimmerShader = shader
+                cachedShimmerHalfW = halfW
+                shimmerPaint.shader = shader
             }
-            shimmerPaint.shader = LinearGradient(
-                0f, centerY - halfW, 0f, centerY + halfW,
-                intArrayOf(Color.TRANSPARENT, tint, Color.TRANSPARENT),
-                floatArrayOf(0f, 0.5f, 1f),
-                Shader.TileMode.CLAMP
-            )
+            shimmerMatrix.setTranslate(0f, centerY)
+            shader.setLocalMatrix(shimmerMatrix)
+            shimmerPaint.alpha = alpha
             canvas.drawRect(0f, bandTop, w, h, shimmerPaint)
         }
 
@@ -438,11 +543,17 @@ private class ScrollStepButtonView(
 ) : View(context) {
 
     private val density = context.resources.displayMetrics.density
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var locked = true
+    private var overlayHidden = false
     private var countdownFraction = 1f // 1f -> 0f over 3s
     private var spinAngleDeg = 0f
 
-    private var countdownAnimator: ValueAnimator? = null
+    private var countdownStartMs = 0L
+    private var countdownDurationMs = 0L
+    private var countdownToken = 0L
+    private var countdownFrameCallback: Choreographer.FrameCallback? = null
+    private var countdownFallbackRunnable: Runnable? = null
     private var spinnerAnimator: ValueAnimator? = null
 
     private val ringRect = RectF()
@@ -476,38 +587,75 @@ private class ScrollStepButtonView(
         isClickable = !isLocked
         if (isLocked) {
             cancelCountdown()
-            startSpinner()
+            if (!overlayHidden) startSpinner()
         } else {
             stopSpinner()
         }
         invalidate()
     }
 
+    fun setOverlayHidden(hidden: Boolean) {
+        if (overlayHidden == hidden) return
+        overlayHidden = hidden
+        if (hidden) {
+            stopSpinner()
+        } else if (locked) {
+            startSpinner()
+        }
+    }
+
     fun startCountdown(durationMs: Long) {
         cancelCountdown()
         stopSpinner()
         if (locked) return
+        countdownDurationMs = durationMs.coerceAtLeast(300L)
+        countdownStartMs = SystemClock.elapsedRealtime()
         countdownFraction = 1f
-        var fired = false
-        countdownAnimator = ValueAnimator.ofFloat(1f, 0f).apply {
-            duration = durationMs.coerceAtLeast(300L)
-            interpolator = LinearInterpolator()
-            addUpdateListener { anim ->
-                countdownFraction = anim.animatedValue as Float
-                invalidate()
-                if (!fired && countdownFraction <= 0.001f) {
-                    fired = true
-                    anim.cancel()
-                    onCountdownFinished()
-                }
+        val myToken = ++countdownToken
+        invalidate()
+        scheduleCountdownTick(myToken)
+    }
+
+    private fun scheduleCountdownTick(token: Long) {
+        val choreographer = runCatching { Choreographer.getInstance() }.getOrNull()
+        if (choreographer != null) {
+            val cb = Choreographer.FrameCallback {
+                onCountdownTick(token)
             }
-            start()
+            countdownFrameCallback = cb
+            choreographer.postFrameCallback(cb)
+        } else {
+            val runnable = Runnable { onCountdownTick(token) }
+            countdownFallbackRunnable = runnable
+            mainHandler.postDelayed(runnable, 16L)
+        }
+    }
+
+    private fun onCountdownTick(token: Long) {
+        countdownFrameCallback = null
+        countdownFallbackRunnable = null
+        if (locked || token != countdownToken) return
+
+        val elapsed = (SystemClock.elapsedRealtime() - countdownStartMs).coerceAtLeast(0L)
+        countdownFraction = (1f - elapsed.toFloat() / countdownDurationMs.toFloat()).coerceIn(0f, 1f)
+        invalidate()
+
+        if (elapsed >= countdownDurationMs) {
+            countdownToken++
+            onCountdownFinished()
+        } else {
+            scheduleCountdownTick(token)
         }
     }
 
     fun cancelCountdown() {
-        countdownAnimator?.cancel()
-        countdownAnimator = null
+        countdownToken++
+        countdownFrameCallback?.let { cb ->
+            runCatching { Choreographer.getInstance().removeFrameCallback(cb) }
+        }
+        countdownFrameCallback = null
+        countdownFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        countdownFallbackRunnable = null
     }
 
     private fun startSpinner() {

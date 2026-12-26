@@ -369,4 +369,141 @@ class LongStitchAlgorithmTest {
         assertTrue(LongStitchAlgorithm.isSameViewport(prev, sameWithClockJitter))
         assertFalse(LongStitchAlgorithm.isSameViewport(prev, scrolled))
     }
+
+    @Test
+    fun alignFrames_detectsReachedBottomDespiteAnimatedBannerAtBottom() {
+        val w = 128
+        val h = 600
+        val fixedTop = 50
+        val fixedBottom = 50
+        val doc = buildSyntheticLongDocument(w, totalHeight = 1600, seed = 42)
+        val prev = renderViewportFrame(doc, w, h, fixedTop, fixedBottom, scrollOffset = 300)
+        val curr = renderViewportFrame(doc, w, h, fixedTop, fixedBottom, scrollOffset = 300)
+
+        // Simulate an animated ad banner / overscroll effect occupying ~12% of content area
+        for (y in 480 until 540) {
+            val base = y * w
+            for (x in 8 until (w - 8)) {
+                curr.luma[base + x] = (255 - (curr.luma[base + x].toInt() and 0xFF)).toByte()
+            }
+        }
+
+        val decision = LongStitchAlgorithm.alignFrames(prev, curr)
+        assertTrue("Expected ReachedBottom despite animated banner, got $decision", decision is StitchDecision.ReachedBottom)
+    }
+
+    @Test
+    fun alignFrames_alignsAcrossGlobalBrightnessShiftViaZnccFallback() {
+        val w = 128
+        val h = 600
+        val fixedTop = 50
+        val fixedBottom = 50
+        val trueShift = 200
+        val doc = buildSyntheticLongDocument(w, totalHeight = 1600, seed = 17)
+        val prev = renderViewportFrame(doc, w, h, fixedTop, fixedBottom, scrollOffset = 0)
+        val curr = renderViewportFrame(doc, w, h, fixedTop, fixedBottom, scrollOffset = trueShift)
+
+        // Apply -28 luma brightness dimming across curr's scrollable region (> MAX_ALLOWED_MAE=14.5)
+        for (y in fixedTop until (h - fixedBottom)) {
+            val base = y * w
+            for (x in 0 until w) {
+                val orig = curr.luma[base + x].toInt() and 0xFF
+                curr.luma[base + x] = (orig - 28).coerceIn(0, 255).toByte()
+            }
+        }
+
+        val decision = LongStitchAlgorithm.alignFrames(prev, curr)
+        assertTrue("Expected Aligned via ZNCC brightness fallback, got $decision", decision is StitchDecision.Aligned)
+        val aligned = decision as StitchDecision.Aligned
+        assertTrue("Expected shift near $trueShift, got ${aligned.shiftRows}", abs(aligned.shiftRows - trueShift) <= 1)
+        assertTrue("Expected usedZnccFallback=true in diagnostics", aligned.diagnostics?.usedZnccFallback == true)
+    }
+
+    @Test
+    fun alignFrames_rejectsSparseTextWrongShiftLoophole() {
+        val w = 128
+        val h = 600
+        val fixedTop = 48
+        val fixedBottom = 48
+        val prevLuma = ByteArray(w * h) { 245.toByte() }
+        val currLuma = ByteArray(w * h) { 245.toByte() }
+
+        // Fixed top/bottom chrome
+        for (y in 0 until fixedTop) {
+            val base = y * w
+            for (x in 16..56) prevLuma[base + x] = 40.toByte()
+            for (x in 16..56) currLuma[base + x] = 40.toByte()
+        }
+        for (y in (h - fixedBottom) until h) {
+            val base = y * w
+            for (x in 20..100) prevLuma[base + x] = 200.toByte()
+            for (x in 20..100) currLuma[base + x] = 200.toByte()
+        }
+
+        // 7 subtle matching dotted rows at shift=200 (would pass post-trim minKeptTextured=6 loophole)
+        for (r in 0 until 7) {
+            val py = 300 + r
+            val cy = 100 + r
+            for (x in 16 until 112 step 2) {
+                prevLuma[py * w + x] = 210.toByte()
+                currLuma[cy * w + x] = 210.toByte()
+            }
+        }
+        // 18 completely mismatched dark text bars in prev[350..386) vs curr[150..186)
+        for (r in 0 until 18) {
+            val py = 350 + r * 2
+            val cy = 150 + r * 2
+            for (x in 10 until 70) prevLuma[py * w + x] = 20.toByte()
+            for (x in 55 until 118) currLuma[cy * w + x] = 20.toByte()
+        }
+
+        val prev = GrayFrame(w, h, prevLuma)
+        val curr = GrayFrame(w, h, currLuma)
+        val decision = LongStitchAlgorithm.alignFrames(prev, curr)
+        assertTrue("Expected Mismatch when majority of textured rows fail to align, got $decision", decision is StitchDecision.Mismatch)
+    }
+
+    @Test
+    fun alignFrames_handlesLarge89PercentScrollShift() {
+        val w = 128
+        val h = 600
+        val fixedTop = 48
+        val fixedBottom = 48
+        val trueShift = 448 // 88.9% of contentH=504 (exceeds previous 86% limit)
+        val doc = buildDarkArticleDocument(w, totalHeight = 1600, seed = 88)
+
+        val prev = renderDarkViewportFrame(doc, w, h, fixedTop, fixedBottom, scrollOffset = 0)
+        val curr = renderDarkViewportFrame(doc, w, h, fixedTop, fixedBottom, scrollOffset = trueShift)
+
+        val decision = LongStitchAlgorithm.alignFrames(prev, curr)
+        assertTrue("Expected Aligned at 88.9% shift, got $decision", decision is StitchDecision.Aligned)
+        val aligned = decision as StitchDecision.Aligned
+        assertTrue("Expected shift near $trueShift, got ${aligned.shiftRows}", abs(aligned.shiftRows - trueShift) <= 1)
+    }
+
+    @Test
+    fun isSameViewport_detectsScrollOnSparseTextScreen() {
+        val w = 128
+        val h = 600
+        val prevLuma = ByteArray(w * h) { 250.toByte() }
+        val currLuma = ByteArray(w * h) { 250.toByte() }
+
+        // Single sparse text block (~3.3% of viewport pixels) that scrolled up by 120 rows
+        for (y in 260 until 276) {
+            val base = y * w
+            for (x in 20 until 80) {
+                if (x % 3 != 0) prevLuma[base + x] = 100.toByte()
+            }
+        }
+        for (y in 140 until 156) {
+            val base = y * w
+            for (x in 20 until 80) {
+                if (x % 3 != 0) currLuma[base + x] = 100.toByte()
+            }
+        }
+
+        val prev = GrayFrame(w, h, prevLuma)
+        val curr = GrayFrame(w, h, currLuma)
+        assertFalse("Sparse text scroll must not falsely match isSameViewport()", LongStitchAlgorithm.isSameViewport(prev, curr))
+    }
 }

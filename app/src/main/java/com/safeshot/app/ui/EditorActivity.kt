@@ -82,6 +82,7 @@ import com.safeshot.app.animation.LumaVeilOverlay
 import com.safeshot.app.animation.LumaVeilThemeMode
 import com.safeshot.app.capture.CaptureSessionStore
 import com.safeshot.app.capture.CaptureSettingsStore
+import com.safeshot.app.capture.Frame1ScanOutcome
 import com.safeshot.app.capture.SafeShotAccessibilityService
 import com.safeshot.app.capture.longshot.LongCaptureStartRequest
 import com.safeshot.app.capture.longshot.LongScreenshotStitcher
@@ -92,11 +93,15 @@ import com.safeshot.app.export.MediaStoreSafeExporter
 import com.safeshot.app.model.CaptureResult
 import com.safeshot.app.model.CaptureSource
 import com.safeshot.app.model.EditorDocument
+import com.safeshot.app.model.RedactionItem
 import com.safeshot.app.notification.LiveCaptureCapsuleManager
 import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -275,24 +280,59 @@ private fun EditorScreen(
         Animatable(if (shouldAnimateCapsuleIn) 0f else 1f)
     }
 
+    var initialScanJob by remember(capture.capturedAtMillis) { mutableStateOf<Job?>(null) }
+    var launchingLongCapture by remember(capture.capturedAtMillis) { mutableStateOf(false) }
+
     // Run offline privacy detection ONCE per capture without ever wiping manual edits or re-running on theme changes.
     LaunchedEffect(capture.capturedAtMillis) {
         if (capture.initialDocument == null) {
+            initialScanJob = coroutineContext[Job]
             isScanning = true
             try {
-                val detected = withContext(Dispatchers.Default) {
-                    runCatching {
-                        withTimeoutOrNull(3000L) {
-                            PrivacyDetectorRegistry.activeDetector?.detect(bitmap)
+                val pending = CaptureSessionStore.getPendingInitialScan(capture.capturedAtMillis)
+                var resolvedDoc: EditorDocument? = null
+                var detected: List<RedactionItem>? = null
+                if (pending != null) {
+                    val outcome = try {
+                        pending.await()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Frame1ScanOutcome.Failed(t.message ?: "pending scan failed")
+                    }
+                    if (outcome is Frame1ScanOutcome.Completed) {
+                        resolvedDoc = outcome.document
+                        detected = outcome.document.items
+                    }
+                }
+                if (resolvedDoc == null) {
+                    detected = withContext(Dispatchers.Default) {
+                        try {
+                            withTimeoutOrNull(3000L) {
+                                PrivacyDetectorRegistry.activeDetector?.detect(bitmap)
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            null
                         }
-                    }.getOrNull()
+                    }
+                }
+                if (resolvedDoc != null &&
+                    !controller.uiState.value.canUndo &&
+                    controller.uiState.value.document.cropStatusBar != resolvedDoc.cropStatusBar
+                ) {
+                    controller.toggleCropStatusBar()
                 }
                 if (!detected.isNullOrEmpty()) {
                     controller.applyInitialDetection(detected)
                 }
+                if (isActive) {
+                    detectionCompleted = true
+                }
             } finally {
-                detectionCompleted = true
                 isScanning = false
+                initialScanJob = null
             }
         }
     }
@@ -461,12 +501,14 @@ private fun EditorScreen(
         capture.screenCount < LongScreenshotStitcher.DEFAULT_MAX_SCREENS
 
     fun handleStartLongCapture() {
-        if (isBusy || isPlayingVeil) return
+        if (isBusy || isPlayingVeil || launchingLongCapture) return
         val service = SafeShotAccessibilityService.instance
         if (service == null || !SafeShotAccessibilityService.isRunning.value) {
             Toast.makeText(context, "Accessibility service is not active", Toast.LENGTH_SHORT).show()
             return
         }
+        launchingLongCapture = true
+        val needScan = !detectionCompleted
         val started = service.startLongCaptureFromEditor(
             LongCaptureStartRequest(
                 source = capture.source,
@@ -474,13 +516,19 @@ private fun EditorScreen(
                 statusBarHeightPx = capture.statusBarHeightPx,
                 initialTiles = tiles,
                 initialDocument = uiState.document,
-                frame1NeedsScan = !detectionCompleted,
+                frame1NeedsScan = needScan,
                 isDarkTheme = sessionIsDark,
                 screenCountSoFar = capture.screenCount
             )
         )
         if (started) {
+            if (needScan) {
+                initialScanJob?.cancel()
+            }
             onClose()
+        } else {
+            launchingLongCapture = false
+            Toast.makeText(context, "无法启动长截图，请稍后重试", Toast.LENGTH_SHORT).show()
         }
     }
 

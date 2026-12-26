@@ -12,6 +12,7 @@ import com.safeshot.app.model.RedactionItem
 import com.safeshot.app.model.RedactionSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -29,6 +30,20 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
+sealed class Frame1ScanOutcome {
+    data class Completed(val document: EditorDocument) : Frame1ScanOutcome()
+    data class Failed(val reason: String) : Frame1ScanOutcome()
+}
+
+data class PersistedLongResumeState(
+    val capturedAtMillis: Long,
+    val bodyTileCount: Int,
+    val lastBodyEndInLastFrame: Int,
+    val screenCount: Int,
+    val lastFullFrame: Bitmap,
+    val lastContentBottomInLastFrame: Int = lastBodyEndInLastFrame
+)
+
 /**
  * In-memory + Disk L2 screenshot session store.
  * Avoids TransactionTooLargeException on Intent handoffs and survives Android process death.
@@ -37,6 +52,7 @@ object CaptureSessionStore {
     private const val SESSION_CACHE_DIR = "session_cache"
     private const val CAPTURE_FILE_NAME = "latest_capture.png"
     private const val TILE_FILE_PREFIX = "latest_tile_"
+    private const val RESUME_FRAME_FILE_NAME = "latest_resume_frame.png"
     private const val META_FILE_NAME = "latest_meta.json"
     private const val MAX_META_FILE_BYTES = 2L * 1024L * 1024L
     private const val MAX_DECODE_PIXELS = 60_000_000L
@@ -44,14 +60,40 @@ object CaptureSessionStore {
     private val _latestResult = MutableStateFlow<CaptureResult?>(null)
     val latestResult: StateFlow<CaptureResult?> = _latestResult.asStateFlow()
 
+    @Volatile
+    private var latestResumeState: PersistedLongResumeState? = null
+
+    private val pendingScanLock = Any()
+    private var pendingScanCapturedAtMillis: Long = -1L
+    private var pendingScanDeferred: Deferred<Frame1ScanOutcome>? = null
+
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeGeneration = AtomicLong(0L)
     private val diskLock = Any()
     private var pendingWriteJob: Job? = null
 
     @JvmOverloads
-    fun update(result: CaptureResult, context: Context? = null, persistToDisk: Boolean = true) {
+    fun update(
+        result: CaptureResult,
+        context: Context? = null,
+        persistToDisk: Boolean = true,
+        resumeState: PersistedLongResumeState? = null
+    ) {
         _latestResult.value = result
+        synchronized(pendingScanLock) {
+            if (pendingScanCapturedAtMillis != result.capturedAtMillis) {
+                pendingScanCapturedAtMillis = -1L
+                pendingScanDeferred = null
+            }
+        }
+        val validResume = resumeState?.takeIf {
+            !it.lastFullFrame.isRecycled &&
+                it.capturedAtMillis == result.capturedAtMillis &&
+                it.bodyTileCount >= 1 &&
+                it.lastBodyEndInLastFrame >= 1 &&
+                it.screenCount >= 1
+        }
+        latestResumeState = validResume
         if (!persistToDisk) return
 
         val generation = writeGeneration.incrementAndGet()
@@ -76,9 +118,86 @@ object CaptureSessionStore {
                     context = appContext,
                     result = result,
                     tiles = tilesSnapshot,
+                    resumeState = validResume,
                     generation = generation
                 )
             }
+        }
+    }
+
+    fun loadResumeState(context: Context, expectedCapturedAtMillis: Long): PersistedLongResumeState? {
+        latestResumeState?.takeIf {
+            it.capturedAtMillis == expectedCapturedAtMillis && !it.lastFullFrame.isRecycled
+        }?.let { return it }
+
+        val appContext = context.applicationContext
+        return synchronized(diskLock) {
+            latestResumeState?.takeIf {
+                it.capturedAtMillis == expectedCapturedAtMillis && !it.lastFullFrame.isRecycled
+            }?.let { return@synchronized it }
+
+            val dir = sessionCacheDir(appContext)
+            val metaFile = File(dir, META_FILE_NAME)
+            val resumeFile = File(dir, RESUME_FRAME_FILE_NAME)
+            if (!metaFile.isFile || !resumeFile.isFile) {
+                return@synchronized null
+            }
+
+            try {
+                val metaLength = metaFile.length()
+                if (metaLength <= 0L || metaLength > MAX_META_FILE_BYTES) {
+                    return@synchronized null
+                }
+                val parsed = parseMetadata(metaFile.readText(Charsets.UTF_8)) ?: return@synchronized null
+                if (parsed.result.capturedAtMillis != expectedCapturedAtMillis) {
+                    return@synchronized null
+                }
+                val resumeMeta = parsed.resumeMeta ?: return@synchronized null
+                if (resumeMeta.bodyTileCount < 1 ||
+                    resumeMeta.lastBodyEndInLastFrame < 1 ||
+                    resumeMeta.screenCount < 1
+                ) {
+                    return@synchronized null
+                }
+
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(resumeFile.absolutePath, boundsOpts)
+                val outW = boundsOpts.outWidth
+                val outH = boundsOpts.outHeight
+                if (outW <= 0 || outH <= 0 || outW.toLong() * outH.toLong() > MAX_DECODE_PIXELS) {
+                    return@synchronized null
+                }
+
+                val decoded = BitmapFactory.decodeFile(resumeFile.absolutePath) ?: return@synchronized null
+                if (decoded.isRecycled || resumeMeta.lastBodyEndInLastFrame > decoded.height) {
+                    if (!decoded.isRecycled) decoded.recycle()
+                    return@synchronized null
+                }
+
+                val resumeContentBottom = resumeMeta.lastContentBottomInLastFrame
+                    .coerceIn(resumeMeta.lastBodyEndInLastFrame, decoded.height)
+                PersistedLongResumeState(
+                    capturedAtMillis = expectedCapturedAtMillis,
+                    bodyTileCount = resumeMeta.bodyTileCount,
+                    lastBodyEndInLastFrame = resumeMeta.lastBodyEndInLastFrame,
+                    screenCount = resumeMeta.screenCount,
+                    lastFullFrame = decoded,
+                    lastContentBottomInLastFrame = resumeContentBottom
+                ).also { latestResumeState = it }
+            } catch (_: OutOfMemoryError) {
+                null
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+
+    @JvmOverloads
+    fun clearResumeState(context: Context? = null) {
+        latestResumeState = null
+        val appContext = context?.applicationContext ?: return
+        synchronized(diskLock) {
+            File(sessionCacheDir(appContext), RESUME_FRAME_FILE_NAME).delete()
         }
     }
 
@@ -207,9 +326,71 @@ object CaptureSessionStore {
         }
     }
 
+    fun registerPendingInitialScan(capturedAtMillis: Long, deferred: Deferred<Frame1ScanOutcome>) {
+        synchronized(pendingScanLock) {
+            pendingScanCapturedAtMillis = capturedAtMillis
+            pendingScanDeferred = deferred
+        }
+    }
+
+    fun getPendingInitialScan(capturedAtMillis: Long): Deferred<Frame1ScanOutcome>? {
+        synchronized(pendingScanLock) {
+            return pendingScanDeferred?.takeIf { pendingScanCapturedAtMillis == capturedAtMillis }
+        }
+    }
+
+    fun clearPendingInitialScan(capturedAtMillis: Long? = null) {
+        synchronized(pendingScanLock) {
+            if (capturedAtMillis == null || pendingScanCapturedAtMillis == capturedAtMillis) {
+                pendingScanCapturedAtMillis = -1L
+                pendingScanDeferred = null
+            }
+        }
+    }
+
+    @JvmOverloads
+    fun updateInitialDocumentIfMatching(
+        capturedAtMillis: Long,
+        document: EditorDocument,
+        context: Context? = null
+    ): Boolean {
+        val updated: CaptureResult
+        val preservedResume: PersistedLongResumeState?
+        synchronized(pendingScanLock) {
+            val current = _latestResult.value
+            if (current == null ||
+                current.capturedAtMillis != capturedAtMillis ||
+                current.initialDocument != null
+            ) {
+                if (pendingScanCapturedAtMillis == capturedAtMillis) {
+                    pendingScanCapturedAtMillis = -1L
+                    pendingScanDeferred = null
+                }
+                return false
+            }
+            updated = current.copy(initialDocument = document)
+            preservedResume = latestResumeState?.takeIf {
+                it.capturedAtMillis == capturedAtMillis && !it.lastFullFrame.isRecycled
+            }
+            if (pendingScanCapturedAtMillis == capturedAtMillis) {
+                pendingScanCapturedAtMillis = -1L
+                pendingScanDeferred = null
+            }
+        }
+        update(
+            result = updated,
+            context = context,
+            persistToDisk = context != null,
+            resumeState = preservedResume
+        )
+        return true
+    }
+
     @JvmOverloads
     fun clear(context: Context? = null) {
         _latestResult.value = null
+        latestResumeState = null
+        clearPendingInitialScan(null)
         val appContext = context?.applicationContext
         synchronized(diskLock) {
             writeGeneration.incrementAndGet()
@@ -224,6 +405,7 @@ object CaptureSessionStore {
     private fun deleteSessionCacheFilesLocked(context: Context) {
         val dir = sessionCacheDir(context)
         File(dir, CAPTURE_FILE_NAME).delete()
+        File(dir, RESUME_FRAME_FILE_NAME).delete()
         File(dir, META_FILE_NAME).delete()
         dir.listFiles()?.forEach { file ->
             if (file.name.startsWith(TILE_FILE_PREFIX) ||
@@ -239,6 +421,7 @@ object CaptureSessionStore {
         context: Context,
         result: CaptureResult,
         tiles: List<CaptureTile>,
+        resumeState: PersistedLongResumeState?,
         generation: Long
     ) {
         val dir = sessionCacheDir(context)
@@ -253,11 +436,15 @@ object CaptureSessionStore {
             val width = tiles.first().width
             val height = tiles.maxOf { it.bottomPx }
             val isMultiTile = tiles.size > 1
+            val validResume = resumeState?.takeIf {
+                !it.lastFullFrame.isRecycled && it.capturedAtMillis == result.capturedAtMillis
+            }
             val metaBytes = serializeMetadata(
                 result = result,
                 imageWidth = width,
                 imageHeight = height,
-                tileTops = if (isMultiTile) tiles.map { it.topPx } else emptyList()
+                tileTops = if (isMultiTile) tiles.map { it.topPx } else emptyList(),
+                resumeState = validResume
             ).toByteArray(Charsets.UTF_8)
 
             if (!isMultiTile) {
@@ -292,6 +479,24 @@ object CaptureSessionStore {
                 }
             }
 
+            if (validResume != null) {
+                coroutineContext.ensureActive()
+                if (writeGeneration.get() != generation) return
+                val resumeBmp = validResume.lastFullFrame
+                if (!resumeBmp.isRecycled) {
+                    val resumeTmp = File(dir, "$RESUME_FRAME_FILE_NAME.tmp.$generation")
+                    val resumeTarget = File(dir, RESUME_FRAME_FILE_NAME)
+                    tempImageFiles.add(resumeTmp to resumeTarget)
+                    FileOutputStream(resumeTmp).use { fos ->
+                        if (resumeBmp.isRecycled) return
+                        val ok = resumeBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                        if (!ok) throw IOException("Failed to compress resume frame to PNG")
+                        fos.flush()
+                        fos.fd.sync()
+                    }
+                }
+            }
+
             coroutineContext.ensureActive()
             if (writeGeneration.get() != generation) return
 
@@ -316,6 +521,7 @@ object CaptureSessionStore {
                 val newTargetNames = tempImageFiles.mapTo(HashSet()) { it.second.name }
                 dir.listFiles()?.forEach { existing ->
                     val isManagedImage = existing.name == CAPTURE_FILE_NAME ||
+                        existing.name == RESUME_FRAME_FILE_NAME ||
                         (existing.name.startsWith(TILE_FILE_PREFIX) && existing.name.endsWith(".png"))
                     if (isManagedImage && existing.name !in newTargetNames) {
                         existing.delete()
@@ -364,7 +570,8 @@ object CaptureSessionStore {
         result: CaptureResult,
         imageWidth: Int,
         imageHeight: Int,
-        tileTops: List<Int>
+        tileTops: List<Int>,
+        resumeState: PersistedLongResumeState? = null
     ): String {
         val root = JSONObject().apply {
             put("source", result.source.name)
@@ -377,6 +584,7 @@ object CaptureSessionStore {
             put("isLongCapture", result.isLongCapture)
             put("screenCount", result.screenCount)
             put("reachedScrollEnd", result.reachedScrollEnd)
+            result.preservedDarkTheme?.let { put("preservedDarkTheme", it) }
             if (tileTops.size > 1) {
                 val arr = JSONArray()
                 tileTops.forEach { arr.put(it) }
@@ -387,6 +595,17 @@ object CaptureSessionStore {
             }
             result.initialDocument?.let { doc ->
                 put("initialDocument", serializeDocument(doc))
+            }
+            if (resumeState != null) {
+                put(
+                    "resumeMeta",
+                    JSONObject().apply {
+                        put("bodyTileCount", resumeState.bodyTileCount)
+                        put("lastBodyEndInLastFrame", resumeState.lastBodyEndInLastFrame)
+                        put("lastContentBottomInLastFrame", resumeState.lastContentBottomInLastFrame)
+                        put("screenCount", resumeState.screenCount)
+                    }
+                )
             }
         }
         return root.toString()
@@ -416,11 +635,19 @@ object CaptureSessionStore {
         }
     }
 
+    private data class ResumeMeta(
+        val bodyTileCount: Int,
+        val lastBodyEndInLastFrame: Int,
+        val lastContentBottomInLastFrame: Int,
+        val screenCount: Int
+    )
+
     private data class ParsedMetadata(
         val result: CaptureResult,
         val imageWidth: Int,
         val imageHeight: Int,
-        val tileTops: List<Int>
+        val tileTops: List<Int>,
+        val resumeMeta: ResumeMeta?
     )
 
     private fun parseMetadata(rawJson: String): ParsedMetadata? {
@@ -436,6 +663,11 @@ object CaptureSessionStore {
         val isLongCapture = root.optBoolean("isLongCapture", false)
         val screenCount = root.optInt("screenCount", 1).coerceAtLeast(1)
         val reachedScrollEnd = root.optBoolean("reachedScrollEnd", false)
+        val preservedDarkTheme = if (root.has("preservedDarkTheme") && !root.isNull("preservedDarkTheme")) {
+            root.getBoolean("preservedDarkTheme")
+        } else {
+            null
+        }
         val tileTops = root.optJSONArray("tileTops")?.let { arr ->
             buildList(arr.length()) {
                 for (i in 0 until arr.length()) {
@@ -453,6 +685,18 @@ object CaptureSessionStore {
         } else {
             null
         }
+        val resumeMeta = if (root.has("resumeMeta") && !root.isNull("resumeMeta")) {
+            val rm = root.getJSONObject("resumeMeta")
+            val bodyEnd = rm.optInt("lastBodyEndInLastFrame", 0)
+            ResumeMeta(
+                bodyTileCount = rm.optInt("bodyTileCount", 0),
+                lastBodyEndInLastFrame = bodyEnd,
+                lastContentBottomInLastFrame = rm.optInt("lastContentBottomInLastFrame", bodyEnd),
+                screenCount = rm.optInt("screenCount", screenCount)
+            )
+        } else {
+            null
+        }
         return ParsedMetadata(
             result = CaptureResult(
                 bitmap = null,
@@ -466,11 +710,13 @@ object CaptureSessionStore {
                 initialDocument = initialDocument,
                 isLongCapture = isLongCapture,
                 screenCount = screenCount,
-                reachedScrollEnd = reachedScrollEnd
+                reachedScrollEnd = reachedScrollEnd,
+                preservedDarkTheme = preservedDarkTheme
             ),
             imageWidth = imageWidth,
             imageHeight = imageHeight,
-            tileTops = tileTops
+            tileTops = tileTops,
+            resumeMeta = resumeMeta
         )
     }
 

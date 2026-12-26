@@ -17,6 +17,7 @@ object CaptureSettingsStore {
     private const val KEY_ANIMATION_ALTERNATE_NEXT_DARK = "luma_veil_alternate_next_dark"
     private const val KEY_SHARE_ONLY_DEFAULT = "share_only_default"
     private const val KEY_LIVE_CAPSULE_MODE_ENABLED = "live_capsule_mode_enabled"
+    private const val KEY_FLOATING_BAR_FIRST_ENABLED = "floating_bar_first_enabled"
 
     const val DEFAULT_OHO_DELAY_MS = 180L
     const val DEFAULT_TILE_DELAY_MS = 500L
@@ -26,6 +27,7 @@ object CaptureSettingsStore {
     const val DEFAULT_ANIMATION_DURATION_MS = 1000L
     const val DEFAULT_SHARE_ONLY_DEFAULT = true
     const val DEFAULT_LIVE_CAPSULE_MODE_ENABLED = false
+    const val DEFAULT_FLOATING_BAR_FIRST_ENABLED = true
 
     fun getOhoDelayMs(context: Context): Long {
         return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -154,6 +156,18 @@ object CaptureSettingsStore {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_LIVE_CAPSULE_MODE_ENABLED, enabled)
+            .apply()
+    }
+
+    fun isFloatingBarFirstEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_FLOATING_BAR_FIRST_ENABLED, DEFAULT_FLOATING_BAR_FIRST_ENABLED)
+    }
+
+    fun setFloatingBarFirstEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_FLOATING_BAR_FIRST_ENABLED, enabled)
             .apply()
     }
 }

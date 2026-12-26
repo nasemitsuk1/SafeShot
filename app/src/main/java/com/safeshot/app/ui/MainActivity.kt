@@ -233,6 +233,7 @@ private fun MainSetupScreenContent(
     val isServiceRunning by SafeShotAccessibilityService.isRunning.collectAsState()
 
     var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+    var floatingBarFirst by remember { mutableStateOf(CaptureSettingsStore.isFloatingBarFirstEnabled(context)) }
     var saveOriginal by remember { mutableStateOf(CaptureSettingsStore.getSaveOriginalEnabled(context)) }
     var exportStyle by remember { mutableStateOf(CaptureSettingsStore.getRedactionExportStyle(context)) }
     var autoCropStatusBar by remember { mutableStateOf(CaptureSettingsStore.getAutoCropStatusBar(context)) }
@@ -298,6 +299,7 @@ private fun MainSetupScreenContent(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 batteryExempt = isIgnoringBatteryOptimizations(context)
+                floatingBarFirst = CaptureSettingsStore.isFloatingBarFirstEnabled(context)
                 hasNotifPermission = LiveCaptureCapsuleManager.hasPostNotificationsPermission(context)
                 canPromote = LiveCaptureCapsuleManager.canPostPromotedNotifications(context)
             }
@@ -415,6 +417,20 @@ private fun MainSetupScreenContent(
                     title = "Redaction style",
                     selectedValue = exportStyle.displayName,
                     onClick = { showExportStyleDialog = true }
+                )
+                OneUiInsetDivider()
+                OneUiSwitchRow(
+                    title = "Floating preview bar",
+                    subtitle = if (floatingBarFirst) {
+                        "Show One UI floating bar after capture for instant scroll capture, quick share, or edit."
+                    } else {
+                        "Open full-screen editor immediately after capture."
+                    },
+                    checked = floatingBarFirst,
+                    onCheckedChange = { enabled ->
+                        floatingBarFirst = enabled
+                        CaptureSettingsStore.setFloatingBarFirstEnabled(context, enabled)
+                    }
                 )
                 OneUiInsetDivider()
                 OneUiSwitchRow(

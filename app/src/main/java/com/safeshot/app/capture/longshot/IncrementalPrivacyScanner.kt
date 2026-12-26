@@ -5,6 +5,8 @@ import android.graphics.RectF
 import com.safeshot.app.detection.PrivacyDetector
 import com.safeshot.app.detection.SensitiveTextRuleEngine
 import com.safeshot.app.model.RedactionItem
+import com.safeshot.app.model.RedactionSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -37,11 +39,15 @@ object IncrementalPrivacyScanner {
         }
 
         val rawDetected = withContext(Dispatchers.Default) {
-            runCatching {
+            try {
                 withTimeoutOrNull(timeoutMs) {
                     detector.detect(sliceBitmap)
-                }
-            }.getOrNull().orEmpty()
+                }.orEmpty()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                emptyList()
+            }
         }
 
         if (rawDetected.isEmpty()) {
@@ -86,15 +92,33 @@ object IncrementalPrivacyScanner {
                 merged.add(candidate.copy(bounds = RectF(candidate.bounds)))
                 addedCount++
             } else {
-                // Keep existing item untouched (never resurrect a user-disabled box or overwrite manual edit),
-                // unless an existing auto item is strictly inside a higher-priority custom keyword hit.
+                // Keep manual edits and user-disabled boxes immutable.
                 val prior = merged[duplicateIdx]
-                if (prior.isEnabled &&
+                if (prior.source == RedactionSource.MANUAL || !prior.isEnabled) {
+                    continue
+                }
+
+                val priorArea = (prior.bounds.width() * prior.bounds.height()).coerceAtLeast(0f)
+                val incomingArea = (candidate.bounds.width() * candidate.bounds.height()).coerceAtLeast(0f)
+                val isKeywordUpgrade =
                     candidate.label == SensitiveTextRuleEngine.CUSTOM_KEYWORD_LABEL &&
-                    prior.label != SensitiveTextRuleEngine.CUSTOM_KEYWORD_LABEL
-                ) {
+                        prior.label != SensitiveTextRuleEngine.CUSTOM_KEYWORD_LABEL
+                val expandsBounds =
+                    candidate.bounds.left < prior.bounds.left - 2f ||
+                        candidate.bounds.top < prior.bounds.top - 2f ||
+                        candidate.bounds.right > prior.bounds.right + 2f ||
+                        candidate.bounds.bottom > prior.bounds.bottom + 2f
+                val isMeaningfullyLarger = incomingArea > priorArea * 1.15f || expandsBounds
+
+                if (isKeywordUpgrade || isMeaningfullyLarger) {
+                    val nextLabel = when {
+                        prior.label == SensitiveTextRuleEngine.CUSTOM_KEYWORD_LABEL -> prior.label
+                        isKeywordUpgrade -> candidate.label
+                        prior.label == "Account ID" && candidate.label != "Account ID" -> candidate.label
+                        else -> prior.label
+                    }
                     merged[duplicateIdx] = prior.copy(
-                        label = candidate.label,
+                        label = nextLabel,
                         bounds = RectF(
                             min(prior.bounds.left, candidate.bounds.left),
                             min(prior.bounds.top, candidate.bounds.top),
@@ -109,13 +133,17 @@ object IncrementalPrivacyScanner {
     }
 
     /**
-     * Filters out items that resided strictly inside a trimmed first-frame bottom chrome strip
-     * (so bottom nav bar false hits aren't orphaned in the middle of the stitched screenshot).
+     * Filters out auto-detected items that resided strictly inside a trimmed first-frame bottom
+     * chrome strip while always preserving user-drawn MANUAL redactions.
      */
     fun trimItemsBelowY(items: List<RedactionItem>, maxBodyY: Int): List<RedactionItem> {
         val limit = maxBodyY.toFloat()
-        return items.filter { it.bounds.top < limit - 4f }.map { item ->
-            if (item.bounds.bottom > limit) {
+        return items.mapNotNull { item ->
+            if (item.source == RedactionSource.MANUAL) {
+                item
+            } else if (item.bounds.top >= limit - 4f) {
+                null
+            } else if (item.bounds.bottom > limit) {
                 item.copy(bounds = RectF(item.bounds.left, item.bounds.top, item.bounds.right, limit))
             } else {
                 item

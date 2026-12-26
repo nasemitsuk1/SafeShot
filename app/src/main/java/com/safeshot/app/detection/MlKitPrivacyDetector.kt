@@ -18,6 +18,7 @@ import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.safeshot.app.model.RedactionItem
 import com.safeshot.app.model.RedactionSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -78,24 +79,30 @@ class MlKitPrivacyDetector @JvmOverloads constructor(
         val imgH = bitmap.height
 
         val ocrDeferred = async {
-            runCatching {
+            try {
                 val customKeywords = customKeywordsProvider()
                 val ocrText = textRecognizer.process(inputImage).awaitResult()
                 val regexItems = SensitiveTextRuleEngine.extractFromOcr(ocrText, imgW, imgH, customKeywords)
-                val nerItems = runCatching {
+                val nerItems = try {
                     onnxNerDetector?.extractFromOcr(ocrText, imgW, imgH).orEmpty()
-                }.onFailure { e ->
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Throwable) {
                     Log.w(TAG, "ONNX NER extraction failed", e)
-                }.getOrDefault(emptyList())
+                    emptyList()
+                }
                 val dedupedOcr = deduplicateOverlapping(regexItems + nerItems)
                 expandAndSeparateOcrItems(dedupedOcr, imgW, imgH)
-            }.onFailure { e ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
                 Log.w(TAG, "ML Kit Chinese OCR failed", e)
-            }.getOrDefault(emptyList())
+                emptyList()
+            }
         }
 
         val faceDeferred = async {
-            runCatching {
+            try {
                 val faces = faceDetector.process(inputImage).awaitResult()
                 faces.mapIndexedNotNull { idx, face ->
                     val b = face.boundingBox
@@ -116,13 +123,16 @@ class MlKitPrivacyDetector @JvmOverloads constructor(
                         isEnabled = true
                     )
                 }
-            }.onFailure { e ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
                 Log.w(TAG, "ML Kit Face Detection failed", e)
-            }.getOrDefault(emptyList())
+                emptyList()
+            }
         }
 
         val barcodeDeferred = async {
-            runCatching {
+            try {
                 val barcodes = barcodeScanner.process(inputImage).awaitResult()
                 barcodes.mapIndexedNotNull { idx, barcode ->
                     val b = barcode.boundingBox ?: return@mapIndexedNotNull null
@@ -143,9 +153,12 @@ class MlKitPrivacyDetector @JvmOverloads constructor(
                         isEnabled = true
                     )
                 }
-            }.onFailure { e ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
                 Log.w(TAG, "ML Kit Barcode Scanning failed", e)
-            }.getOrDefault(emptyList())
+                emptyList()
+            }
         }
 
         val combined = ocrDeferred.await() + faceDeferred.await() + barcodeDeferred.await()

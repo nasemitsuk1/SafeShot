@@ -9,7 +9,7 @@ import org.junit.Test
 class ScrollControllerMathTest {
 
     @Test
-    fun buildScrollGesturePlan_producesEaseOutAndMicroBrakeSegments() {
+    fun buildScrollGesturePlan_producesDragAndZeroVelocityStationaryHoldSegments() {
         val plan = ControlledScrollDriver.buildScrollGesturePlan(
             targetLeft = 0,
             targetTop = 180,
@@ -21,38 +21,72 @@ class ScrollControllerMathTest {
         assertNotNull(plan)
         val nonNullPlan = plan!!
 
-        assertEquals(3, nonNullPlan.segments.size)
-        val seg0 = nonNullPlan.segments[0]
-        val seg1 = nonNullPlan.segments[1]
-        val seg2 = nonNullPlan.segments[2]
+        assertEquals(2, nonNullPlan.segments.size)
+        val dragSeg = nonNullPlan.segments[0]
+        val holdSeg = nonNullPlan.segments[1]
 
-        // Contiguous upward swipe coordinates
-        assertTrue(seg0.startY > seg0.endY)
-        assertEquals(seg0.endY, seg1.startY, 1e-3f)
-        assertTrue(seg1.startY > seg1.endY)
-        assertEquals(seg1.endY, seg2.startY, 1e-3f)
-        assertTrue(seg2.startY > seg2.endY)
+        // Segment 0: upward drag covering totalDistancePx
+        assertTrue(dragSeg.startY > dragSeg.endY)
+        assertEquals(nonNullPlan.totalDistancePx, dragSeg.distancePx, 1e-3f)
+        assertTrue("Expected drag velocity > 0, got ${dragSeg.velocityPxPerSec}", dragSeg.velocityPxPerSec > 0f)
+
+        // Segment 1: stationary hold at endY for >= 120ms so LSQ2 and Impulse both flush to zero
+        assertEquals(dragSeg.endY, holdSeg.startY, 1e-3f)
+        assertEquals(holdSeg.startY, holdSeg.endY, 1e-3f)
+        assertEquals(0f, holdSeg.distancePx, 1e-3f)
+        assertEquals(0f, holdSeg.velocityPxPerSec, 1e-3f)
+        assertTrue("Expected stationary hold duration >= 120ms, got ${holdSeg.durationMs}", holdSeg.durationMs >= 120L)
 
         // Conservative distance keeping ~55% overlap
         assertTrue(
             "Expected totalDistancePx (${nonNullPlan.totalDistancePx}) in [28%, 44%] of 2340",
             nonNullPlan.totalDistancePx in (2340f * 0.28f)..(2340f * 0.44f)
         )
+    }
 
-        // Strictly decreasing velocity across cruise -> decel -> micro-brake
-        assertTrue(
-            "Expected cruise (${seg0.velocityPxPerSec}) > decel (${seg1.velocityPxPerSec})",
-            seg0.velocityPxPerSec > seg1.velocityPxPerSec
-        )
-        assertTrue(
-            "Expected decel (${seg1.velocityPxPerSec}) > brake (${seg2.velocityPxPerSec})",
-            seg1.velocityPxPerSec > seg2.velocityPxPerSec
-        )
+    @Test
+    fun buildScrollGesturePlan_respectsExcludeBottomPxOverlayClearance() {
+        val screenW = 1080
+        val screenH = 2340
+        val excludeBottomPx = 520 // leaves top [0..1820] clear of bottom overlay
 
-        // Brake exceeds Android VelocityTracker's 100ms window and moves gently below fling threshold
-        assertTrue("Expected brake duration >= 140ms, got ${seg2.durationMs}", seg2.durationMs >= 140L)
-        assertTrue("Expected non-zero brake distance >= 1px, got ${seg2.distancePx}", seg2.distancePx >= 1f)
-        assertTrue("Expected brake velocity <= 25 px/s, got ${seg2.velocityPxPerSec}", seg2.velocityPxPerSec <= 25f)
+        val plan = ControlledScrollDriver.buildScrollGesturePlan(
+            targetLeft = 0,
+            targetTop = 800,
+            targetRight = screenW,
+            targetBottom = 2250,
+            screenW = screenW,
+            screenH = screenH,
+            excludeBottomPx = excludeBottomPx
+        )
+        assertNotNull(plan)
+        val nonNullPlan = plan!!
+        val startY = nonNullPlan.segments.first().startY
+        val endY = nonNullPlan.segments.last().endY
+        assertTrue(
+            "Expected startY ($startY) <= screenH - excludeBottomPx (${screenH - excludeBottomPx})",
+            startY <= (screenH - excludeBottomPx).toFloat()
+        )
+        assertTrue("Expected startY > endY", startY > endY)
+    }
+
+    @Test
+    fun buildScrollGesturePlan_fallsBackGracefullyWhenOverlayExclusionWouldShrinkBelowMinimumUsableHeight() {
+        val screenW = 1080
+        val screenH = 2340
+        // targetTop=1700 -> safeTop=1794; excludeBottomPx=520 would cap bottom at 1820 (usableH=26 < 160),
+        // so driver must fall back to baseSafeBottom (1966 -> usableH=172) rather than returning null.
+        val plan = ControlledScrollDriver.buildScrollGesturePlan(
+            targetLeft = 0,
+            targetTop = 1700,
+            targetRight = screenW,
+            targetBottom = 2300,
+            screenW = screenW,
+            screenH = screenH,
+            excludeBottomPx = 520
+        )
+        assertNotNull(plan)
+        assertTrue(plan!!.totalDistancePx >= 100f)
     }
 
     @Test
