@@ -82,7 +82,6 @@ import com.safeshot.app.animation.LumaVeilOverlay
 import com.safeshot.app.animation.LumaVeilThemeMode
 import com.safeshot.app.capture.CaptureSessionStore
 import com.safeshot.app.capture.CaptureSettingsStore
-import com.safeshot.app.capture.Frame1ScanOutcome
 import com.safeshot.app.capture.SafeShotAccessibilityService
 import com.safeshot.app.capture.longshot.LongCaptureStartRequest
 import com.safeshot.app.capture.longshot.LongScreenshotStitcher
@@ -267,7 +266,6 @@ private fun EditorScreen(
     // the editor feels seamless without flashing black/white.
     val shouldSkipVeil = isLongCapture || capture.skipTransitionAnimation
     var isPlayingVeil by remember(capture.capturedAtMillis) { mutableStateOf(animEnabled && !shouldSkipVeil) }
-    var isScanning by remember(capture.capturedAtMillis) { mutableStateOf(capture.initialDocument == null) }
     // Unpause RedactionMistOverlay right when Phase 2 starts (via onPhase2Start) so Phase 1 has
     // dedicated GPU bandwidth and live GL mist is already flowing as Phase 2's cutout opens.
     var mistFlowActive by remember(capture.capturedAtMillis) { mutableStateOf(!animEnabled || shouldSkipVeil) }
@@ -287,42 +285,17 @@ private fun EditorScreen(
     LaunchedEffect(capture.capturedAtMillis) {
         if (capture.initialDocument == null) {
             initialScanJob = coroutineContext[Job]
-            isScanning = true
             try {
-                val pending = CaptureSessionStore.getPendingInitialScan(capture.capturedAtMillis)
-                var resolvedDoc: EditorDocument? = null
-                var detected: List<RedactionItem>? = null
-                if (pending != null) {
-                    val outcome = try {
-                        pending.await()
+                val detected = withContext(Dispatchers.Default) {
+                    try {
+                        withTimeoutOrNull(3000L) {
+                            PrivacyDetectorRegistry.activeDetector?.detect(bitmap)
+                        }
                     } catch (ce: CancellationException) {
                         throw ce
-                    } catch (t: Throwable) {
-                        Frame1ScanOutcome.Failed(t.message ?: "pending scan failed")
+                    } catch (_: Throwable) {
+                        null
                     }
-                    if (outcome is Frame1ScanOutcome.Completed) {
-                        resolvedDoc = outcome.document
-                        detected = outcome.document.items
-                    }
-                }
-                if (resolvedDoc == null) {
-                    detected = withContext(Dispatchers.Default) {
-                        try {
-                            withTimeoutOrNull(3000L) {
-                                PrivacyDetectorRegistry.activeDetector?.detect(bitmap)
-                            }
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (_: Throwable) {
-                            null
-                        }
-                    }
-                }
-                if (resolvedDoc != null &&
-                    !controller.uiState.value.canUndo &&
-                    controller.uiState.value.document.cropStatusBar != resolvedDoc.cropStatusBar
-                ) {
-                    controller.toggleCropStatusBar()
                 }
                 if (!detected.isNullOrEmpty()) {
                     controller.applyInitialDetection(detected)
@@ -331,7 +304,6 @@ private fun EditorScreen(
                     detectionCompleted = true
                 }
             } finally {
-                isScanning = false
                 initialScanJob = null
             }
         }
@@ -533,10 +505,6 @@ private fun EditorScreen(
     }
 
     fun handleSave() {
-        if (isScanning) {
-            Toast.makeText(context, "Scanning for sensitive info…", Toast.LENGTH_SHORT).show()
-            return
-        }
         if (isBusy) return
         val cachedSavedUri = lastRedactedUri
         if (savedRevision == documentRevision && cachedSavedUri != null) {
@@ -581,10 +549,6 @@ private fun EditorScreen(
     }
 
     fun handleShare() {
-        if (isScanning) {
-            Toast.makeText(context, "Scanning for sensitive info…", Toast.LENGTH_SHORT).show()
-            return
-        }
         if (isBusy) return
 
         val shareOnly = CaptureSettingsStore.getShareOnlyDefault(context)
@@ -799,7 +763,6 @@ private fun EditorScreen(
                 showScrollCapture = showScrollCaptureAction,
                 isSaving = isSaving,
                 isSharing = isSharing,
-                isScanning = isScanning,
                 isBusy = isBusy || isPlayingVeil,
                 onScrollCapture = { handleStartLongCapture() },
                 onUndo = { controller.undo() },
@@ -850,7 +813,6 @@ private fun OneUiFloatingCapsule(
     showScrollCapture: Boolean,
     isSaving: Boolean,
     isSharing: Boolean,
-    isScanning: Boolean,
     isBusy: Boolean,
     onScrollCapture: () -> Unit,
     onUndo: () -> Unit,
@@ -951,7 +913,7 @@ private fun OneUiFloatingCapsule(
             }
 
             CapsuleIconButton(
-                enabled = !isBusy && !isScanning,
+                enabled = !isBusy,
                 baseColor = iconBaseColor,
                 contentDescription = "Save",
                 onClick = onSave
@@ -968,7 +930,7 @@ private fun OneUiFloatingCapsule(
             }
 
             CapsuleIconButton(
-                enabled = !isBusy && !isScanning,
+                enabled = !isBusy,
                 baseColor = iconBaseColor,
                 contentDescription = "Share",
                 onClick = onShare

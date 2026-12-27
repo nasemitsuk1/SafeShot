@@ -12,7 +12,6 @@ import com.safeshot.app.model.RedactionItem
 import com.safeshot.app.model.RedactionSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -29,11 +28,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
-
-sealed class Frame1ScanOutcome {
-    data class Completed(val document: EditorDocument) : Frame1ScanOutcome()
-    data class Failed(val reason: String) : Frame1ScanOutcome()
-}
 
 data class PersistedLongResumeState(
     val capturedAtMillis: Long,
@@ -63,10 +57,6 @@ object CaptureSessionStore {
     @Volatile
     private var latestResumeState: PersistedLongResumeState? = null
 
-    private val pendingScanLock = Any()
-    private var pendingScanCapturedAtMillis: Long = -1L
-    private var pendingScanDeferred: Deferred<Frame1ScanOutcome>? = null
-
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val writeGeneration = AtomicLong(0L)
     private val diskLock = Any()
@@ -80,12 +70,6 @@ object CaptureSessionStore {
         resumeState: PersistedLongResumeState? = null
     ) {
         _latestResult.value = result
-        synchronized(pendingScanLock) {
-            if (pendingScanCapturedAtMillis != result.capturedAtMillis) {
-                pendingScanCapturedAtMillis = -1L
-                pendingScanDeferred = null
-            }
-        }
         val validResume = resumeState?.takeIf {
             !it.lastFullFrame.isRecycled &&
                 it.capturedAtMillis == result.capturedAtMillis &&
@@ -326,71 +310,10 @@ object CaptureSessionStore {
         }
     }
 
-    fun registerPendingInitialScan(capturedAtMillis: Long, deferred: Deferred<Frame1ScanOutcome>) {
-        synchronized(pendingScanLock) {
-            pendingScanCapturedAtMillis = capturedAtMillis
-            pendingScanDeferred = deferred
-        }
-    }
-
-    fun getPendingInitialScan(capturedAtMillis: Long): Deferred<Frame1ScanOutcome>? {
-        synchronized(pendingScanLock) {
-            return pendingScanDeferred?.takeIf { pendingScanCapturedAtMillis == capturedAtMillis }
-        }
-    }
-
-    fun clearPendingInitialScan(capturedAtMillis: Long? = null) {
-        synchronized(pendingScanLock) {
-            if (capturedAtMillis == null || pendingScanCapturedAtMillis == capturedAtMillis) {
-                pendingScanCapturedAtMillis = -1L
-                pendingScanDeferred = null
-            }
-        }
-    }
-
-    @JvmOverloads
-    fun updateInitialDocumentIfMatching(
-        capturedAtMillis: Long,
-        document: EditorDocument,
-        context: Context? = null
-    ): Boolean {
-        val updated: CaptureResult
-        val preservedResume: PersistedLongResumeState?
-        synchronized(pendingScanLock) {
-            val current = _latestResult.value
-            if (current == null ||
-                current.capturedAtMillis != capturedAtMillis ||
-                current.initialDocument != null
-            ) {
-                if (pendingScanCapturedAtMillis == capturedAtMillis) {
-                    pendingScanCapturedAtMillis = -1L
-                    pendingScanDeferred = null
-                }
-                return false
-            }
-            updated = current.copy(initialDocument = document)
-            preservedResume = latestResumeState?.takeIf {
-                it.capturedAtMillis == capturedAtMillis && !it.lastFullFrame.isRecycled
-            }
-            if (pendingScanCapturedAtMillis == capturedAtMillis) {
-                pendingScanCapturedAtMillis = -1L
-                pendingScanDeferred = null
-            }
-        }
-        update(
-            result = updated,
-            context = context,
-            persistToDisk = context != null,
-            resumeState = preservedResume
-        )
-        return true
-    }
-
     @JvmOverloads
     fun clear(context: Context? = null) {
         _latestResult.value = null
         latestResumeState = null
-        clearPendingInitialScan(null)
         val appContext = context?.applicationContext
         synchronized(diskLock) {
             writeGeneration.incrementAndGet()

@@ -90,15 +90,30 @@ class OnnxNerDetector private constructor(
     /**
      * Runs offline Chinese NER over ML Kit OCR lines and maps detected spans back onto
      * tight character/element bounding boxes.
+     *
+     * @param deadlineNanoTime Optional monotonic [System.nanoTime] soft deadline. If reached
+     *   before or between chunks, remaining chunks are skipped without throwing.
+     * @param allowBlockingModelLoad When false, skips synchronous cold model initialization
+     *   (triggering [warmUpAsync] in the background instead) so live capture never stalls.
      */
     fun extractFromOcr(
         ocrText: Text,
         imageWidth: Int,
-        imageHeight: Int
+        imageHeight: Int,
+        deadlineNanoTime: Long? = null,
+        allowBlockingModelLoad: Boolean = true
     ): List<RedactionItem> {
         if (imageWidth <= 0 || imageHeight <= 0) return emptyList()
+        if (isPastDeadline(deadlineNanoTime)) return emptyList()
 
-        val loaded = getOrLoadRuntime() ?: return emptyList()
+        val loaded = if (allowBlockingModelLoad) {
+            getOrLoadRuntime()
+        } else {
+            runtime ?: run {
+                warmUpAsync()
+                null
+            }
+        } ?: return emptyList()
 
         val statusBarCutoffY = imageHeight * STATUS_BAR_CUTOFF_RATIO
 
@@ -121,7 +136,8 @@ class OnnxNerDetector private constructor(
         var seq = 1
 
         for (chunk in chunks) {
-            val spans = runChunkInference(loaded, chunk)
+            if (isPastDeadline(deadlineNanoTime)) break
+            val spans = runChunkInference(loaded, chunk, deadlineNanoTime)
             for (span in spans) {
                 val displayLabel = PRIVACY_ENTITY_LABELS[span.entityType] ?: continue
                 if (span.avgConfidence < MIN_CONFIDENCE) continue
@@ -388,14 +404,17 @@ class OnnxNerDetector private constructor(
 
     private fun runChunkInference(
         loaded: LoadedRuntime,
-        chunk: TokenizedChunk
+        chunk: TokenizedChunk,
+        deadlineNanoTime: Long?
     ): List<RawSpan> {
+        if (isPastDeadline(deadlineNanoTime)) return emptyList()
         val seqLen = chunk.inputIds.size
         val numLabels = loaded.labels.size
         val shape = longArrayOf(1L, seqLen.toLong())
 
         return runCatching {
             synchronized(runLock) {
+                if (isPastDeadline(deadlineNanoTime)) return emptyList()
                 OnnxTensor.createTensor(loaded.env, LongBuffer.wrap(chunk.inputIds), shape).use { inputIdsTensor ->
                     OnnxTensor.createTensor(loaded.env, LongBuffer.wrap(chunk.attentionMask), shape)
                         .use { attentionMaskTensor ->
@@ -586,6 +605,10 @@ class OnnxNerDetector private constructor(
 
     private fun isTrimmableEdgeChar(ch: Char): Boolean {
         return ch.isWhitespace() || ch in EDGE_TRIM_CHARS
+    }
+
+    private fun isPastDeadline(deadlineNanoTime: Long?): Boolean {
+        return deadlineNanoTime != null && (System.nanoTime() - deadlineNanoTime) >= 0L
     }
 
     private fun isCjkIdeograph(ch: Char): Boolean {

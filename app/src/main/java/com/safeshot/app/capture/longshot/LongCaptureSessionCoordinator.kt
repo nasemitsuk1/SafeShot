@@ -14,7 +14,6 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
 import com.safeshot.app.capture.CaptureSessionStore
-import com.safeshot.app.capture.Frame1ScanOutcome
 import com.safeshot.app.capture.LongShotFrameResult
 import com.safeshot.app.capture.PersistedLongResumeState
 import com.safeshot.app.detection.PrivacyDetectorRegistry
@@ -27,7 +26,6 @@ import com.safeshot.app.model.RedactionSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -181,38 +179,6 @@ open class LongCaptureSessionCoordinator(
     }
 
     open fun startFromEditor(request: LongCaptureStartRequest): Boolean {
-        val pendingScan = if (request.frame1NeedsScan) {
-            CaptureSessionStore.getPendingInitialScan(request.capturedAtMillis)
-        } else {
-            null
-        }
-        return startSessionInternal(
-            request = request,
-            skipEditorDismissWait = false,
-            explicitTargetPackage = null,
-            pendingFrame1Scan = pendingScan
-        )
-    }
-
-    open fun startOverActiveTarget(
-        request: LongCaptureStartRequest,
-        activeTargetPackage: String? = null,
-        pendingFrame1Scan: Deferred<Frame1ScanOutcome>? = null
-    ): Boolean {
-        return startSessionInternal(
-            request = request,
-            skipEditorDismissWait = true,
-            explicitTargetPackage = activeTargetPackage,
-            pendingFrame1Scan = pendingFrame1Scan
-        )
-    }
-
-    private fun startSessionInternal(
-        request: LongCaptureStartRequest,
-        skipEditorDismissWait: Boolean,
-        explicitTargetPackage: String?,
-        pendingFrame1Scan: Deferred<Frame1ScanOutcome>?
-    ): Boolean {
         if (request.initialTiles.isEmpty() || request.initialTiles.any { it.bitmap.isRecycled }) {
             logW("startSession rejected: initialTiles empty or recycled")
             return false
@@ -230,13 +196,8 @@ open class LongCaptureSessionCoordinator(
         isFinalizing.set(false)
         isStepBusy.set(true)
         leftTargetAppDuringStep.set(false)
-        awaitingTargetResume = !skipEditorDismissWait
-        targetPackageName = if (skipEditorDismissWait) {
-            explicitTargetPackage?.takeUnless { isIgnoredPackage(it, emptySet()) }
-                ?: resolveTargetPackageSnapshot()
-        } else {
-            null
-        }
+        awaitingTargetResume = true
+        targetPackageName = null
         currentRequest = request
         initialStoredResultOnStart = CaptureSessionStore.latestResult.value
         cropStatusBar = request.initialDocument.cropStatusBar
@@ -246,17 +207,13 @@ open class LongCaptureSessionCoordinator(
         sliceCounter = request.screenCountSoFar.coerceAtLeast(1)
         sessionStartElapsedMs = SystemClock.elapsedRealtime()
 
-        val memResume = if (!skipEditorDismissWait) {
-            lastResumableSession?.takeIf {
-                it.capturedAtMillis == request.capturedAtMillis &&
-                    !it.snapshot.lastFullFrame.isRecycled &&
-                    it.snapshot.bodyTiles.none { t -> t.bitmap.isRecycled }
-            }
-        } else {
-            null
+        val memResume = lastResumableSession?.takeIf {
+            it.capturedAtMillis == request.capturedAtMillis &&
+                !it.snapshot.lastFullFrame.isRecycled &&
+                it.snapshot.bodyTiles.none { t -> t.bitmap.isRecycled }
         }
         val appCtx = runCatching { service.applicationContext }.getOrNull()
-        val diskResume = if (!skipEditorDismissWait && memResume == null && request.initialTiles.size > 1 && appCtx != null) {
+        val diskResume = if (memResume == null && request.initialTiles.size > 1 && appCtx != null) {
             runCatching {
                 CaptureSessionStore.loadResumeState(appCtx, request.capturedAtMillis)
             }.getOrNull()
@@ -342,9 +299,7 @@ open class LongCaptureSessionCoordinator(
 
         activeJob = scope.launch {
             try {
-                if (!skipEditorDismissWait) {
-                    waitForTargetAppWindow()
-                }
+                waitForTargetAppWindow()
 
                 if (sessionToken.get() != myToken) return@launch
                 if (leftTargetAppDuringStep.get()) {
@@ -370,48 +325,22 @@ open class LongCaptureSessionCoordinator(
                     return@launch
                 }
 
-                // Reuse in-flight/completed Frame 1 scan if provided, or scan Frame 1 on demand
-                if (pendingFrame1Scan != null || request.frame1NeedsScan) {
-                    if (pendingFrame1Scan == null || !pendingFrame1Scan.isCompleted) {
-                        overlayCtrl.setBusyLocked("正在扫描首屏…")
-                    }
+                // Scan Frame 1 on demand if user tapped scroll-capture before editor scan completed
+                if (request.frame1NeedsScan) {
+                    overlayCtrl.setBusyLocked("正在扫描首屏…")
                     hasUnscannedCommittedWork = true
                     val scanJob = scope.launch(start = CoroutineStart.LAZY) {
                         try {
-                            var resolved = false
-                            if (pendingFrame1Scan != null) {
-                                val outcome = try {
-                                    pendingFrame1Scan.await()
-                                } catch (ce: CancellationException) {
-                                    throw ce
-                                } catch (t: Throwable) {
-                                    Frame1ScanOutcome.Failed(t.message ?: "pending scan error")
-                                }
-                                if (outcome is Frame1ScanOutcome.Completed) {
-                                    if (sessionToken.get() == myToken) {
-                                        cropStatusBar = outcome.document.cropStatusBar
-                                        val merged = IncrementalPrivacyScanner.mergeIncrementalItems(
-                                            existing = accumulatedItems,
-                                            incoming = outcome.document.items
-                                        )
-                                        accumulatedItems = merged.mergedItems.toMutableList()
-                                        hasUnscannedCommittedWork = false
-                                    }
-                                    resolved = true
-                                }
-                            }
-                            if (!resolved) {
-                                val firstScan = IncrementalPrivacyScanner.scanAndMergeSlice(
-                                    detector = PrivacyDetectorRegistry.activeDetector,
-                                    sliceBitmap = request.initialTiles.first().bitmap,
-                                    sliceOriginY = 0,
-                                    sliceIndex = 1,
-                                    existingItems = accumulatedItems
-                                )
-                                if (sessionToken.get() == myToken) {
-                                    accumulatedItems = firstScan.mergedItems.toMutableList()
-                                    hasUnscannedCommittedWork = false
-                                }
+                            val firstScan = IncrementalPrivacyScanner.scanAndMergeSlice(
+                                detector = PrivacyDetectorRegistry.activeDetector,
+                                sliceBitmap = request.initialTiles.first().bitmap,
+                                sliceOriginY = 0,
+                                sliceIndex = 1,
+                                existingItems = accumulatedItems
+                            )
+                            if (sessionToken.get() == myToken) {
+                                accumulatedItems = firstScan.mergedItems.toMutableList()
+                                hasUnscannedCommittedWork = false
                             }
                         } finally {
                             if (activeScanJob === coroutineContext[Job]) activeScanJob = null

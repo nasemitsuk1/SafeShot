@@ -7,11 +7,8 @@ import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.net.Uri
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -22,42 +19,22 @@ import android.view.Display
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityWindowInfo
-import android.widget.Toast
-import com.safeshot.app.animation.LumaVeilThemeMode
 import com.safeshot.app.capture.longshot.LongCaptureSessionCoordinator
 import com.safeshot.app.capture.longshot.LongCaptureStartRequest
-import com.safeshot.app.capture.longshot.PostCaptureFloatingBarController
 import com.safeshot.app.detection.PrivacyDetectorRegistry
-import com.safeshot.app.export.MediaStoreSafeExporter
-import com.safeshot.app.export.SafeExporter
 import com.safeshot.app.model.CaptureError
 import com.safeshot.app.model.CaptureResult
 import com.safeshot.app.model.CaptureSource
-import com.safeshot.app.model.EditorDocument
-import com.safeshot.app.notification.LiveCaptureCapsuleManager
 import com.safeshot.app.ui.CaptureDebugActivity
 import com.safeshot.app.ui.EditorActivity
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
-import kotlin.math.roundToInt
-import kotlin.random.Random
 
 sealed class LongShotFrameResult {
     data class Success(val bitmap: Bitmap, val isLikelyPureBlack: Boolean = false) : LongShotFrameResult()
@@ -74,44 +51,19 @@ open class SafeShotAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val isCapturing = AtomicBoolean(false)
     private val isLongShotCapturing = AtomicBoolean(false)
-    private val isFloatingBarActionRunning = AtomicBoolean(false)
     private val lastCaptureTimestamp = AtomicLong(0L)
 
     @Volatile
     private var effectiveLongShotCooldownMs = INITIAL_LONGSHOT_COOLDOWN_MS
 
-    @Volatile
-    private var serviceScope: CoroutineScope = newServiceScope()
-
-    @Volatile
-    private var activeFloatingBar: PostCaptureFloatingBarController? = null
-
-    @Volatile
-    private var floatingBarTargetPackage: String? = null
-
-    @Volatile
-    private var floatingBarCapturedAtMillis: Long = 0L
-
-    private var activeFloatingScanJob: Deferred<Frame1ScanOutcome>? = null
-    private var activeFloatingExportJob: Job? = null
-
     private var accessibilityButtonCallback: AccessibilityButtonController.AccessibilityButtonCallback? = null
     private var longCaptureCoordinator: LongCaptureSessionCoordinator? = null
-
-    private fun newServiceScope(): CoroutineScope =
-        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         isCapturing.set(false)
         isLongShotCapturing.set(false)
-        isFloatingBarActionRunning.set(false)
         effectiveLongShotCooldownMs = INITIAL_LONGSHOT_COOLDOWN_MS
-        dismissFloatingBar(cancelScan = true)
-        activeFloatingExportJob?.cancel()
-        activeFloatingExportJob = null
-        serviceScope.cancel()
-        serviceScope = newServiceScope()
         PrivacyDetectorRegistry.configure(applicationContext)
         longCaptureCoordinator?.cancelAll()
         longCaptureCoordinator = LongCaptureSessionCoordinator(
@@ -159,25 +111,6 @@ open class SafeShotAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString()
-
-        val floatingBar = activeFloatingBar
-        if (floatingBar != null &&
-            floatingBar.isShowing &&
-            !isFloatingBarActionRunning.get() &&
-            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-        ) {
-            val targetPkg = floatingBarTargetPackage
-            if (!targetPkg.isNullOrBlank() &&
-                !pkg.isNullOrBlank() &&
-                pkg != targetPkg &&
-                pkg != packageName &&
-                pkg !in IGNORED_PACKAGES &&
-                shouldDismissFloatingBarOnWindowSwitch(pkg, targetPkg)
-            ) {
-                dismissFloatingBar(cancelScan = false)
-            }
-        }
-
         val coordinator = longCaptureCoordinator ?: return
         if (!coordinator.isRunning) return
         when (event.eventType) {
@@ -199,15 +132,10 @@ open class SafeShotAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         unregisterAccessibilityShortcutCallback()
-        dismissFloatingBar(cancelScan = true)
-        activeFloatingExportJob?.cancel()
-        activeFloatingExportJob = null
-        serviceScope.cancel()
         longCaptureCoordinator?.cancelAll()
         longCaptureCoordinator = null
         isCapturing.set(false)
         isLongShotCapturing.set(false)
-        isFloatingBarActionRunning.set(false)
         mainHandler.removeCallbacksAndMessages(null)
         if (instance === this) {
             instance = null
@@ -218,15 +146,10 @@ open class SafeShotAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         unregisterAccessibilityShortcutCallback()
-        dismissFloatingBar(cancelScan = true)
-        activeFloatingExportJob?.cancel()
-        activeFloatingExportJob = null
-        serviceScope.cancel()
         longCaptureCoordinator?.cancelAll()
         longCaptureCoordinator = null
         isCapturing.set(false)
         isLongShotCapturing.set(false)
-        isFloatingBarActionRunning.set(false)
         if (instance === this) {
             instance = null
         }
@@ -238,11 +161,7 @@ open class SafeShotAccessibilityService : AccessibilityService() {
     fun startLongCaptureFromEditor(request: LongCaptureStartRequest): Boolean {
         val coordinator = longCaptureCoordinator ?: return false
         if (coordinator.isRunning || isCapturing.get()) return false
-        val started = coordinator.startFromEditor(request)
-        if (started) {
-            dismissFloatingBar(cancelScan = false)
-        }
-        return started
+        return coordinator.startFromEditor(request)
     }
 
     fun requestCapture(
@@ -250,10 +169,6 @@ open class SafeShotAccessibilityService : AccessibilityService() {
         delayMs: Long,
         onCaptureFinished: (() -> Unit)? = null
     ) {
-        val floatingBarWasShowing = activeFloatingBar?.isShowing == true
-        if (floatingBarWasShowing) {
-            dismissFloatingBar(cancelScan = !isFloatingBarActionRunning.get())
-        }
         val longShotWasInFlight = isLongShotCapturing.get()
         longCaptureCoordinator?.cancelAll()
         if (!isCapturing.compareAndSet(false, true)) {
@@ -293,11 +208,7 @@ open class SafeShotAccessibilityService : AccessibilityService() {
             MIN_CAPTURE_INTERVAL_MS
         }
         val cooldownWait = (cooldownTarget - sinceLast).coerceAtLeast(0L)
-        val shutterFloor = if (floatingBarWasShowing) FLOATING_BAR_SHUTTER_CLEARANCE_MS else 0L
-        val baseDelay = maxOf(
-            if (longShotWasInFlight) maxOf(delayMs, 350L) else delayMs,
-            shutterFloor
-        )
+        val baseDelay = if (longShotWasInFlight) maxOf(delayMs, 350L) else delayMs
         val effectiveDelay = maxOf(baseDelay, cooldownWait)
 
         mainHandler.postDelayed({
@@ -420,472 +331,7 @@ open class SafeShotAccessibilityService : AccessibilityService() {
         onCaptureFinished: (() -> Unit)? = null
     ) {
         CaptureSessionStore.update(result, applicationContext)
-        if (result.error == null &&
-            result.hasValidImage &&
-            CaptureSettingsStore.isFloatingBarFirstEnabled(this) &&
-            result.source != CaptureSource.SYSTEM_SHARE
-        ) {
-            presentFloatingBarAfterCapture(result, onCaptureFinished)
-            return
-        }
         launchTargetActivityForTest(result, onCaptureFinished)
-    }
-
-    private fun presentFloatingBarAfterCapture(
-        result: CaptureResult,
-        onCaptureFinished: (() -> Unit)?
-    ) {
-        val activeTargetPkg = resolveActiveTargetPackage()
-        val sessionIsDark = resolveSessionDarkTheme()
-        val storedResult = result.copy(preservedDarkTheme = sessionIsDark)
-        CaptureSessionStore.update(storedResult, applicationContext)
-
-        val shouldCropStatusBar = CaptureSettingsStore.getAutoCropStatusBar(this) &&
-            storedResult.statusBarHeightPx > 0
-        val frameBitmap = storedResult.effectiveTiles.first().bitmap
-
-        dismissFloatingBar(cancelScan = !isFloatingBarActionRunning.get())
-
-        val frame1ScanDeferred: Deferred<Frame1ScanOutcome> = serviceScope.async(Dispatchers.Default) {
-            val detector = PrivacyDetectorRegistry.activeDetector
-                ?: return@async Frame1ScanOutcome.Failed("Privacy detector unavailable")
-            try {
-                val detected = withTimeoutOrNull(FRAME1_SCAN_TIMEOUT_MS) {
-                    detector.detect(frameBitmap)
-                }
-                if (detected == null) {
-                    Frame1ScanOutcome.Failed("Privacy scan timed out")
-                } else {
-                    Frame1ScanOutcome.Completed(
-                        EditorDocument(
-                            cropStatusBar = shouldCropStatusBar,
-                            items = detected
-                        )
-                    )
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                Frame1ScanOutcome.Failed(t.localizedMessage ?: "Privacy scan failed")
-            }
-        }
-
-        CaptureSessionStore.registerPendingInitialScan(storedResult.capturedAtMillis, frame1ScanDeferred)
-        activeFloatingScanJob = frame1ScanDeferred
-        floatingBarTargetPackage = activeTargetPkg
-        floatingBarCapturedAtMillis = storedResult.capturedAtMillis
-
-        lateinit var floatingBar: PostCaptureFloatingBarController
-        floatingBar = createPostCaptureFloatingBar(
-            isDarkTheme = sessionIsDark,
-            onScrollCaptureClicked = {
-                if (!isFloatingBarActionRunning.compareAndSet(false, true)) return@createPostCaptureFloatingBar
-                try {
-                    dismissFloatingBar(cancelScan = false)
-                    val latest = CaptureSessionStore.latestResult.value?.takeIf {
-                        it.capturedAtMillis == storedResult.capturedAtMillis && it.hasValidImage
-                    } ?: storedResult
-                    val initialDoc = latest.initialDocument ?: EditorDocument(
-                        cropStatusBar = shouldCropStatusBar,
-                        items = emptyList()
-                    )
-                    val req = LongCaptureStartRequest(
-                        source = latest.source,
-                        capturedAtMillis = latest.capturedAtMillis,
-                        statusBarHeightPx = latest.statusBarHeightPx,
-                        initialTiles = latest.effectiveTiles,
-                        initialDocument = initialDoc,
-                        frame1NeedsScan = latest.initialDocument == null,
-                        isDarkTheme = sessionIsDark,
-                        screenCountSoFar = latest.screenCount
-                    )
-                    val started = longCaptureCoordinator?.startOverActiveTarget(
-                        request = req,
-                        activeTargetPackage = activeTargetPkg,
-                        pendingFrame1Scan = frame1ScanDeferred
-                    ) == true
-                    if (!started) {
-                        showToast("无法启动长截图，已在编辑器中打开")
-                        launchEditorDirectly()
-                    }
-                } finally {
-                    isFloatingBarActionRunning.set(false)
-                }
-            },
-            onEditClicked = {
-                if (isFloatingBarActionRunning.get()) return@createPostCaptureFloatingBar
-                dismissFloatingBar(cancelScan = false)
-                launchEditorDirectly()
-            },
-            onShareClicked = {
-                handleFloatingBarExport(
-                    isShare = true,
-                    floatingBar = floatingBar,
-                    storedResult = storedResult,
-                    frame1ScanDeferred = frame1ScanDeferred,
-                    sessionIsDark = sessionIsDark
-                )
-            },
-            onSaveClicked = {
-                handleFloatingBarExport(
-                    isShare = false,
-                    floatingBar = floatingBar,
-                    storedResult = storedResult,
-                    frame1ScanDeferred = frame1ScanDeferred,
-                    sessionIsDark = sessionIsDark
-                )
-            },
-            onDismissClicked = {
-                if (isFloatingBarActionRunning.get()) return@createPostCaptureFloatingBar
-                dismissFloatingBar(cancelScan = false)
-            },
-            onAutoDismissed = {
-                if (isFloatingBarActionRunning.get()) return@createPostCaptureFloatingBar
-                dismissFloatingBar(cancelScan = false)
-            }
-        )
-
-        activeFloatingBar = floatingBar
-        val preview = buildFloatingPreviewBitmap(frameBitmap)
-        val shown = floatingBar.show(preview, PostCaptureFloatingBarController.DEFAULT_AUTO_DISMISS_MS)
-        if (!shown) {
-            if (activeFloatingBar === floatingBar) {
-                activeFloatingBar = null
-                floatingBarTargetPackage = null
-                floatingBarCapturedAtMillis = 0L
-            }
-            launchTargetActivityForTest(storedResult, onCaptureFinished)
-            return
-        }
-
-        if (!frame1ScanDeferred.isCompleted) {
-            floatingBar.updateScanState(isScanning = true, maskedCount = 0, scanFailed = false)
-        }
-        onCaptureFinished?.invoke()
-
-        serviceScope.launch {
-            val outcome = try {
-                frame1ScanDeferred.await()
-            } catch (_: CancellationException) {
-                return@launch
-            } catch (t: Throwable) {
-                Frame1ScanOutcome.Failed(t.localizedMessage ?: "Privacy scan failed")
-            }
-            when (outcome) {
-                is Frame1ScanOutcome.Completed -> {
-                    CaptureSessionStore.updateInitialDocumentIfMatching(
-                        capturedAtMillis = storedResult.capturedAtMillis,
-                        document = outcome.document,
-                        context = applicationContext
-                    )
-                    if (activeFloatingBar === floatingBar &&
-                        floatingBar.isShowing &&
-                        !isFloatingBarActionRunning.get()
-                    ) {
-                        floatingBar.updateScanState(
-                            isScanning = false,
-                            maskedCount = outcome.document.items.count { it.isEnabled },
-                            scanFailed = false
-                        )
-                    }
-                }
-                is Frame1ScanOutcome.Failed -> {
-                    if (activeFloatingBar === floatingBar &&
-                        floatingBar.isShowing &&
-                        !isFloatingBarActionRunning.get()
-                    ) {
-                        floatingBar.updateScanState(
-                            isScanning = false,
-                            maskedCount = 0,
-                            scanFailed = true
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    private fun handleFloatingBarExport(
-        isShare: Boolean,
-        floatingBar: PostCaptureFloatingBarController,
-        storedResult: CaptureResult,
-        frame1ScanDeferred: Deferred<Frame1ScanOutcome>,
-        sessionIsDark: Boolean
-    ) {
-        if (!isFloatingBarActionRunning.compareAndSet(false, true)) return
-        floatingBar.setActionBusy("正在隐私识别…")
-        activeFloatingExportJob = serviceScope.launch {
-            try {
-                val outcome = try {
-                    withTimeoutOrNull(EXPORT_SCAN_WAIT_TIMEOUT_MS) {
-                        frame1ScanDeferred.await()
-                    }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    Frame1ScanOutcome.Failed(t.localizedMessage ?: "Privacy scan failed")
-                }
-
-                if (outcome !is Frame1ScanOutcome.Completed) {
-                    dismissFloatingBar(cancelScan = false)
-                    showToast("隐私识别未完成，请在编辑器中确认")
-                    launchEditorDirectly()
-                    return@launch
-                }
-
-                val doc = outcome.document
-                CaptureSessionStore.updateInitialDocumentIfMatching(
-                    capturedAtMillis = storedResult.capturedAtMillis,
-                    document = doc,
-                    context = applicationContext
-                )
-
-                floatingBar.setActionBusy(if (isShare) "正在准备分享…" else "正在保存…")
-                val latest = CaptureSessionStore.latestResult.value?.takeIf {
-                    it.capturedAtMillis == storedResult.capturedAtMillis && it.hasValidImage
-                } ?: storedResult
-                val tiles = latest.effectiveTiles
-                val exporter = createSafeExporter()
-                val exportStyle = CaptureSettingsStore.getRedactionExportStyle(this@SafeShotAccessibilityService)
-                val saveOriginal = CaptureSettingsStore.getSaveOriginalEnabled(this@SafeShotAccessibilityService)
-
-                if (!isShare) {
-                    val saveResult = exporter.exportTiles(
-                        tiles = tiles,
-                        document = doc,
-                        statusBarHeightPx = latest.statusBarHeightPx,
-                        saveOriginal = saveOriginal,
-                        exportStyle = exportStyle,
-                        isDarkTheme = sessionIsDark
-                    )
-                    saveResult.onSuccess { exportResult ->
-                        maybePostFloatingBarCapsule(
-                            capture = latest,
-                            docSnapshot = doc,
-                            shareUri = exportResult.redactedUri,
-                            shareFilePath = null,
-                            isGallerySaved = true
-                        )
-                        dismissFloatingBar(cancelScan = false)
-                        showToast("Saved")
-                    }.onFailure {
-                        dismissFloatingBar(cancelScan = false)
-                        showToast("保存失败，请在编辑器中重试")
-                        launchEditorDirectly()
-                    }
-                } else {
-                    val shareOnly = CaptureSettingsStore.getShareOnlyDefault(this@SafeShotAccessibilityService)
-                    if (shareOnly) {
-                        val cacheResult = exporter.exportTilesToCacheForShare(
-                            tiles = tiles,
-                            document = doc,
-                            statusBarHeightPx = latest.statusBarHeightPx,
-                            exportStyle = exportStyle,
-                            isDarkTheme = sessionIsDark
-                        )
-                        cacheResult.onSuccess { shareCache ->
-                            maybePostFloatingBarCapsule(
-                                capture = latest,
-                                docSnapshot = doc,
-                                shareUri = shareCache.uri,
-                                shareFilePath = shareCache.file.absolutePath,
-                                isGallerySaved = false
-                            )
-                            dismissFloatingBar(cancelScan = false)
-                            val shareIntent = MediaStoreSafeExporter.buildShareIntent(shareCache.uri).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            runCatching { startExternalActivity(shareIntent) }.onFailure {
-                                showToast("无法打开分享面板")
-                            }
-                        }.onFailure {
-                            dismissFloatingBar(cancelScan = false)
-                            showToast("分享准备失败，请在编辑器中重试")
-                            launchEditorDirectly()
-                        }
-                    } else {
-                        val saveResult = exporter.exportTiles(
-                            tiles = tiles,
-                            document = doc,
-                            statusBarHeightPx = latest.statusBarHeightPx,
-                            saveOriginal = saveOriginal,
-                            exportStyle = exportStyle,
-                            isDarkTheme = sessionIsDark
-                        )
-                        saveResult.onSuccess { exportResult ->
-                            maybePostFloatingBarCapsule(
-                                capture = latest,
-                                docSnapshot = doc,
-                                shareUri = exportResult.redactedUri,
-                                shareFilePath = null,
-                                isGallerySaved = true
-                            )
-                            dismissFloatingBar(cancelScan = false)
-                            val shareIntent = MediaStoreSafeExporter.buildShareIntent(exportResult.redactedUri).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            runCatching { startExternalActivity(shareIntent) }.onFailure {
-                                showToast("无法打开分享面板")
-                            }
-                        }.onFailure {
-                            dismissFloatingBar(cancelScan = false)
-                            showToast("分享准备失败，请在编辑器中重试")
-                            launchEditorDirectly()
-                        }
-                    }
-                }
-            } finally {
-                isFloatingBarActionRunning.set(false)
-                if (activeFloatingExportJob === coroutineContext[Job]) {
-                    activeFloatingExportJob = null
-                }
-            }
-        }
-    }
-
-    private fun maybePostFloatingBarCapsule(
-        capture: CaptureResult,
-        docSnapshot: EditorDocument,
-        shareUri: Uri,
-        shareFilePath: String?,
-        isGallerySaved: Boolean
-    ) {
-        if (!CaptureSettingsStore.getLiveCapsuleModeEnabled(this) ||
-            !LiveCaptureCapsuleManager.hasPostNotificationsPermission(this)
-        ) {
-            return
-        }
-        val appCtx = applicationContext
-        CaptureSessionStore.update(capture.copy(initialDocument = docSnapshot), appCtx)
-        LiveCaptureCapsuleManager.showCountdownCapsule(
-            context = appCtx,
-            shareFilePath = shareFilePath,
-            shareUri = shareUri,
-            maskedCount = docSnapshot.items.count { it.isEnabled },
-            isGallerySaved = isGallerySaved
-        )
-    }
-
-    private fun dismissFloatingBar(cancelScan: Boolean) {
-        val bar = activeFloatingBar
-        val capturedAt = floatingBarCapturedAtMillis
-        activeFloatingBar = null
-        floatingBarTargetPackage = null
-        floatingBarCapturedAtMillis = 0L
-        bar?.dismiss()
-        if (cancelScan) {
-            activeFloatingScanJob?.cancel()
-            activeFloatingScanJob = null
-            if (capturedAt > 0L) {
-                CaptureSessionStore.clearPendingInitialScan(capturedAt)
-            }
-        }
-    }
-
-    private fun resolveSessionDarkTheme(): Boolean {
-        val mode = CaptureSettingsStore.getAnimationThemeMode(this)
-        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
-        return when (mode) {
-            LumaVeilThemeMode.SYSTEM -> systemDark
-            LumaVeilThemeMode.DARK -> true
-            LumaVeilThemeMode.LIGHT -> false
-            LumaVeilThemeMode.ALTERNATE -> CaptureSettingsStore.consumeNextAlternatingDark(this)
-            LumaVeilThemeMode.RANDOM -> Random.nextBoolean()
-        }
-    }
-
-    private fun resolveActiveTargetPackage(): String? {
-        val windowList = runCatching { windows }.getOrNull().orEmpty()
-        var activeApp: String? = null
-        val imePkgs = HashSet<String>()
-        for (w in windowList) {
-            val root = runCatching { w.root }.getOrNull()
-            val pkg = runCatching { root?.packageName?.toString() }.getOrNull()
-            if (root != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                @Suppress("DEPRECATION")
-                runCatching { root.recycle() }
-            }
-            if (pkg.isNullOrBlank()) continue
-            when (w.type) {
-                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> imePkgs.add(pkg)
-                AccessibilityWindowInfo.TYPE_APPLICATION -> {
-                    if (pkg != packageName && pkg !in IGNORED_PACKAGES && (w.isActive || w.isFocused)) {
-                        if (activeApp == null) activeApp = pkg
-                    }
-                }
-            }
-        }
-        if (activeApp != null) return activeApp
-
-        val rootPkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
-        return rootPkg?.takeUnless {
-            it == packageName || it in IGNORED_PACKAGES || it in imePkgs
-        }
-    }
-
-    private fun shouldDismissFloatingBarOnWindowSwitch(newPkg: String, targetPkg: String): Boolean {
-        val windowList = runCatching { windows }.getOrNull().orEmpty()
-        if (windowList.isEmpty()) {
-            return true
-        }
-        val visibleAppPackages = HashSet<String>()
-        val imePackages = HashSet<String>()
-        for (w in windowList) {
-            val root = runCatching { w.root }.getOrNull()
-            val pkg = runCatching { root?.packageName?.toString() }.getOrNull()
-            if (root != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                @Suppress("DEPRECATION")
-                runCatching { root.recycle() }
-            }
-            if (pkg.isNullOrBlank()) continue
-            when (w.type) {
-                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> imePackages.add(pkg)
-                AccessibilityWindowInfo.TYPE_APPLICATION -> {
-                    if (pkg != packageName && pkg !in IGNORED_PACKAGES) {
-                        visibleAppPackages.add(pkg)
-                    }
-                }
-            }
-        }
-        if (newPkg in imePackages) return false
-        return newPkg in visibleAppPackages && targetPkg !in visibleAppPackages
-    }
-
-    internal open fun buildFloatingPreviewBitmap(source: Bitmap): Bitmap? {
-        if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
-        val targetW = minOf(FLOATING_PREVIEW_MAX_WIDTH_PX, source.width).coerceAtLeast(1)
-        val targetH = ((source.height.toFloat() / source.width.toFloat()) * targetW)
-            .roundToInt()
-            .coerceIn(1, FLOATING_PREVIEW_MAX_HEIGHT_PX)
-        return Bitmap.createScaledBitmap(source, targetW, targetH, true)
-    }
-
-    internal open fun createPostCaptureFloatingBar(
-        isDarkTheme: Boolean,
-        onScrollCaptureClicked: () -> Unit,
-        onEditClicked: () -> Unit,
-        onShareClicked: () -> Unit,
-        onSaveClicked: () -> Unit,
-        onDismissClicked: () -> Unit,
-        onAutoDismissed: () -> Unit
-    ): PostCaptureFloatingBarController {
-        return PostCaptureFloatingBarController(
-            context = this,
-            isDarkTheme = isDarkTheme,
-            onScrollCaptureClicked = onScrollCaptureClicked,
-            onEditClicked = onEditClicked,
-            onShareClicked = onShareClicked,
-            onSaveClicked = onSaveClicked,
-            onDismissClicked = onDismissClicked,
-            onAutoDismissed = onAutoDismissed
-        )
-    }
-
-    internal open fun createSafeExporter(): SafeExporter = MediaStoreSafeExporter(applicationContext)
-
-    internal open fun startExternalActivity(intent: Intent) {
-        startActivity(intent)
     }
 
     internal open fun launchTargetActivityForTest(
@@ -915,12 +361,6 @@ open class SafeShotAccessibilityService : AccessibilityService() {
         }
         val options = ActivityOptions.makeCustomAnimation(this, 0, 0).toBundle()
         startActivity(intent, options)
-    }
-
-    private fun showToast(message: String) {
-        runCatching {
-            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-        }
     }
 
     internal suspend fun captureSingleFrameForLongShotResult(): LongShotFrameResult {
@@ -1092,12 +532,8 @@ open class SafeShotAccessibilityService : AccessibilityService() {
     internal fun resetLongShotStateForTest() {
         isCapturing.set(false)
         isLongShotCapturing.set(false)
-        isFloatingBarActionRunning.set(false)
         lastCaptureTimestamp.set(0L)
         effectiveLongShotCooldownMs = INITIAL_LONGSHOT_COOLDOWN_MS
-        dismissFloatingBar(cancelScan = true)
-        activeFloatingExportJob?.cancel()
-        activeFloatingExportJob = null
     }
 
     internal fun setLongCaptureCoordinatorForTest(coordinator: LongCaptureSessionCoordinator?) {
@@ -1183,21 +619,6 @@ open class SafeShotAccessibilityService : AccessibilityService() {
         private const val MIN_CAPTURE_INTERVAL_MS = 1100L
         private const val INTERVAL_SHORT_RETRY_DELAY_MS = 680L
         private const val MAX_INTERVAL_SHORT_RETRIES = 2
-        private const val FRAME1_SCAN_TIMEOUT_MS = 3500L
-        private const val EXPORT_SCAN_WAIT_TIMEOUT_MS = 4000L
-        private const val FLOATING_BAR_SHUTTER_CLEARANCE_MS = 65L
-        private const val FLOATING_PREVIEW_MAX_WIDTH_PX = 160
-        private const val FLOATING_PREVIEW_MAX_HEIGHT_PX = 420
-
-        private val IGNORED_PACKAGES = setOf(
-            "com.android.systemui",
-            "android",
-            "com.android.permissioncontroller",
-            "com.google.android.permissioncontroller",
-            "com.samsung.android.sidegesturepad",
-            "com.samsung.android.app.cocktailbarservice",
-            "com.google.android.gms"
-        )
 
         @Volatile
         var instance: SafeShotAccessibilityService? = null

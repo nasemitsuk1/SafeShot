@@ -3,35 +3,20 @@ package com.safeshot.app.capture.longshot
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PathMeasure
 import android.graphics.Rect
-import android.graphics.RectF
-import android.net.Uri
-import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.core.app.ApplicationProvider
-import com.safeshot.app.animation.RedactionExportStyle
 import com.safeshot.app.capture.CaptureSessionStore
-import com.safeshot.app.capture.CaptureSettingsStore
 import com.safeshot.app.capture.LongShotFrameResult
 import com.safeshot.app.capture.LongShotScreenshotHandle
 import com.safeshot.app.capture.SafeShotAccessibilityService
-import com.safeshot.app.detection.PrivacyDetector
-import com.safeshot.app.detection.PrivacyDetectorRegistry
-import com.safeshot.app.export.ExportResult
-import com.safeshot.app.export.SafeExporter
-import com.safeshot.app.export.ShareCacheExportResult
 import com.safeshot.app.model.CaptureError
 import com.safeshot.app.model.CaptureResult
 import com.safeshot.app.model.CaptureSource
-import com.safeshot.app.model.CaptureTile
-import com.safeshot.app.model.EditorDocument
-import com.safeshot.app.model.RedactionItem
-import com.safeshot.app.model.RedactionSource
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.unmockkAll
@@ -51,9 +36,6 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import java.io.File
-import java.util.concurrent.Executor
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -62,24 +44,19 @@ import java.util.concurrent.atomic.AtomicInteger
 class SafeShotLongCaptureServiceTest {
 
     private val createdBitmaps = mutableListOf<Bitmap>()
-    private var savedDetector: PrivacyDetector? = null
 
     @Before
     fun setUp() {
-        savedDetector = PrivacyDetectorRegistry.activeDetector
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         CaptureSessionStore.clear(ctx)
-        CaptureSettingsStore.setFloatingBarFirstEnabled(ctx, CaptureSettingsStore.DEFAULT_FLOATING_BAR_FIRST_ENABLED)
     }
 
     @After
     fun tearDown() {
         unmockkAll()
         ControlledScrollDriver.setNextOverlayExcludeBottomPx(0)
-        PrivacyDetectorRegistry.activeDetector = savedDetector
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         CaptureSessionStore.clear(ctx)
-        CaptureSettingsStore.setFloatingBarFirstEnabled(ctx, CaptureSettingsStore.DEFAULT_FLOATING_BAR_FIRST_ENABLED)
         createdBitmaps.forEach { if (!it.isRecycled) it.recycle() }
         createdBitmaps.clear()
     }
@@ -87,16 +64,6 @@ class SafeShotLongCaptureServiceTest {
     private fun track(bmp: Bitmap): Bitmap {
         createdBitmaps.add(bmp)
         return bmp
-    }
-
-    private fun pumpMainLooperUntil(timeoutMs: Long = 4_000L, condition: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        val mainLooper = shadowOf(Looper.getMainLooper())
-        while (!condition() && System.currentTimeMillis() < deadline) {
-            mainLooper.idleFor(25, TimeUnit.MILLISECONDS)
-            Thread.sleep(5)
-        }
-        assertTrue("Timed out waiting for condition", condition())
     }
 
     // -------------------------------------------------------------------------
@@ -500,32 +467,19 @@ class SafeShotLongCaptureServiceTest {
     }
 
     // -------------------------------------------------------------------------
-    // P2 Post-Capture Floating Preview Bar First tests
+    // Direct-to-Editor delivery tests
     // -------------------------------------------------------------------------
 
     @Test
-    fun deliverResult_routesToFloatingBarWhenEnabledAndRegistersPendingScan() {
+    fun deliverResult_alwaysRoutesDirectlyToTargetActivityAndUpdatesSessionStore() {
         val service = Robolectric.buildService(TestCaptureAccessibilityService::class.java).create().get()
         service.resetLongShotStateForTest()
-        CaptureSettingsStore.setFloatingBarFirstEnabled(service, true)
-
-        val detectedItem = RedactionItem(
-            id = "phone_1",
-            bounds = RectF(10f, 20f, 90f, 50f),
-            label = "Phone Number",
-            source = RedactionSource.AUTO_REGEX,
-            isEnabled = true
-        )
-        val scanGate = CompletableDeferred<List<RedactionItem>>()
-        PrivacyDetectorRegistry.activeDetector = object : PrivacyDetector {
-            override suspend fun detect(bitmap: Bitmap): List<RedactionItem> = scanGate.await()
-        }
-
         val frame = track(Bitmap.createBitmap(120, 240, Bitmap.Config.ARGB_8888)).apply {
             eraseColor(Color.WHITE)
         }
+
         val finished = AtomicBoolean(false)
-        val result = CaptureResult(
+        val okResult = CaptureResult(
             bitmap = frame,
             source = CaptureSource.OHO_SHORTCUT,
             capturedAtMillis = 10_001L,
@@ -533,266 +487,25 @@ class SafeShotLongCaptureServiceTest {
             appliedDelayMs = 0L,
             statusBarHeightPx = 0
         )
+        service.deliverResultForTest(okResult) { finished.set(true) }
 
-        service.deliverResultForTest(result) { finished.set(true) }
-
-        val bar = service.lastFloatingBar
-        assertNotNull("Expected PostCaptureFloatingBarController to be created", bar)
-        assertEquals(1, bar!!.showCalls)
         assertTrue(finished.get())
-        assertTrue("Direct target activity must NOT launch when floating bar succeeds", service.launchedTargetResults.isEmpty())
-        assertTrue(bar.lastIsScanning)
-        assertNotNull(CaptureSessionStore.getPendingInitialScan(10_001L))
-
-        scanGate.complete(listOf(detectedItem))
-        pumpMainLooperUntil {
-            CaptureSessionStore.latestResult.value?.initialDocument != null && !bar.lastIsScanning
-        }
-        assertEquals(1, bar.lastMaskedCount)
-        assertFalse(bar.lastScanFailed)
-    }
-
-    @Test
-    fun deliverResult_bypassesFloatingBarWhenDisabledOrErrorOrSystemShareOrShowFails() {
-        val service = Robolectric.buildService(TestCaptureAccessibilityService::class.java).create().get()
-        val frame = track(Bitmap.createBitmap(120, 240, Bitmap.Config.ARGB_8888))
-
-        // 1. Setting disabled -> direct editor
-        service.resetLongShotStateForTest()
-        CaptureSettingsStore.setFloatingBarFirstEnabled(service, false)
-        service.deliverResultForTest(
-            CaptureResult(
-                bitmap = frame,
-                source = CaptureSource.OHO_SHORTCUT,
-                capturedAtMillis = 20_001L,
-                elapsedMs = 10L,
-                appliedDelayMs = 0L,
-                statusBarHeightPx = 0
-            )
-        )
         assertEquals(1, service.launchedTargetResults.size)
-        assertEquals(0, service.createdFloatingBarsCount)
+        assertEquals(10_001L, service.launchedTargetResults.single().capturedAtMillis)
+        assertEquals(10_001L, CaptureSessionStore.latestResult.value?.capturedAtMillis)
 
-        // 2. Error result -> debug activity even when floating bar enabled
-        service.resetLongShotStateForTest()
-        CaptureSettingsStore.setFloatingBarFirstEnabled(service, true)
-        service.deliverResultForTest(
-            CaptureResult(
-                bitmap = null,
-                source = CaptureSource.OHO_SHORTCUT,
-                capturedAtMillis = 20_002L,
-                elapsedMs = 10L,
-                appliedDelayMs = 0L,
-                statusBarHeightPx = 0,
-                error = CaptureError("ERR", "Err", "Detail")
-            )
+        val errResult = CaptureResult(
+            bitmap = null,
+            source = CaptureSource.OHO_SHORTCUT,
+            capturedAtMillis = 10_002L,
+            elapsedMs = 10L,
+            appliedDelayMs = 0L,
+            statusBarHeightPx = 0,
+            error = CaptureError("ERR", "Err", "Detail")
         )
+        service.deliverResultForTest(errResult)
         assertEquals(2, service.launchedTargetResults.size)
-        assertEquals(0, service.createdFloatingBarsCount)
-
-        // 3. SYSTEM_SHARE -> never intercepted by floating bar
-        service.resetLongShotStateForTest()
-        service.deliverResultForTest(
-            CaptureResult(
-                bitmap = frame,
-                source = CaptureSource.SYSTEM_SHARE,
-                capturedAtMillis = 20_003L,
-                elapsedMs = 10L,
-                appliedDelayMs = 0L,
-                statusBarHeightPx = 0
-            )
-        )
-        assertEquals(3, service.launchedTargetResults.size)
-        assertEquals(0, service.createdFloatingBarsCount)
-
-        // 4. FloatingBar.show() returns false -> immediate fallback to target activity
-        service.resetLongShotStateForTest()
-        service.nextShowResult = false
-        service.deliverResultForTest(
-            CaptureResult(
-                bitmap = frame,
-                source = CaptureSource.QUICK_SETTINGS_TILE,
-                capturedAtMillis = 20_004L,
-                elapsedMs = 10L,
-                appliedDelayMs = 0L,
-                statusBarHeightPx = 0
-            )
-        )
-        assertEquals(4, service.launchedTargetResults.size)
-    }
-
-    @Test
-    fun floatingBar_shareAwaitsScanAndLaunchesChooserWithNewTaskFlag() {
-        val service = Robolectric.buildService(TestCaptureAccessibilityService::class.java).create().get()
-        service.resetLongShotStateForTest()
-        CaptureSettingsStore.setFloatingBarFirstEnabled(service, true)
-        CaptureSettingsStore.setShareOnlyDefault(service, true)
-
-        val scanGate = CompletableDeferred<List<RedactionItem>>()
-        PrivacyDetectorRegistry.activeDetector = object : PrivacyDetector {
-            override suspend fun detect(bitmap: Bitmap): List<RedactionItem> = scanGate.await()
-        }
-
-        val frame = track(Bitmap.createBitmap(120, 240, Bitmap.Config.ARGB_8888)).apply {
-            eraseColor(Color.WHITE)
-        }
-        service.deliverResultForTest(
-            CaptureResult(
-                bitmap = frame,
-                source = CaptureSource.OHO_SHORTCUT,
-                capturedAtMillis = 30_001L,
-                elapsedMs = 20L,
-                appliedDelayMs = 0L,
-                statusBarHeightPx = 0
-            )
-        )
-
-        val bar = service.lastFloatingBar!!
-        bar.triggerShare()
-        assertTrue("Expected busy hint while awaiting scan", bar.busyHints.isNotEmpty())
-        assertEquals(0, service.fakeExporter.shareCacheExportCalls)
-
-        scanGate.complete(
-            listOf(
-                RedactionItem(
-                    id = "pii_1",
-                    bounds = RectF(10f, 10f, 60f, 30f),
-                    label = "ID Card",
-                    source = RedactionSource.AUTO_REGEX,
-                    isEnabled = true
-                )
-            )
-        )
-
-        pumpMainLooperUntil { service.launchedExternalIntents.isNotEmpty() }
-
-        assertEquals(1, service.fakeExporter.shareCacheExportCalls)
-        assertEquals(1, service.fakeExporter.lastDocument?.items?.size)
-        assertFalse(bar.isShowing)
-        val shareIntent = service.launchedExternalIntents.single()
-        assertEquals(Intent.ACTION_CHOOSER, shareIntent.action)
-        assertTrue(
-            "Share chooser from AccessibilityService MUST include FLAG_ACTIVITY_NEW_TASK",
-            (shareIntent.flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0
-        )
-    }
-
-    @Test
-    fun floatingBar_saveRefusesUnredactedExportOnScanFailureAndFallsBackToEditor() {
-        val service = Robolectric.buildService(TestCaptureAccessibilityService::class.java).create().get()
-        service.resetLongShotStateForTest()
-        CaptureSettingsStore.setFloatingBarFirstEnabled(service, true)
-
-        PrivacyDetectorRegistry.activeDetector = object : PrivacyDetector {
-            override suspend fun detect(bitmap: Bitmap): List<RedactionItem> {
-                throw IllegalStateException("Simulated OCR/NER failure")
-            }
-        }
-
-        val frame = track(Bitmap.createBitmap(120, 240, Bitmap.Config.ARGB_8888)).apply {
-            eraseColor(Color.WHITE)
-        }
-        service.deliverResultForTest(
-            CaptureResult(
-                bitmap = frame,
-                source = CaptureSource.OHO_SHORTCUT,
-                capturedAtMillis = 40_001L,
-                elapsedMs = 20L,
-                appliedDelayMs = 0L,
-                statusBarHeightPx = 0
-            )
-        )
-
-        val bar = service.lastFloatingBar!!
-        bar.triggerSave()
-        pumpMainLooperUntil { service.editorDirectLaunchCalls == 1 }
-
-        assertEquals(0, service.fakeExporter.galleryExportCalls)
-        assertEquals(0, service.fakeExporter.shareCacheExportCalls)
-        assertFalse(bar.isShowing)
-    }
-
-    @Test
-    fun floatingBar_scrollCaptureHandoffCallsStartOverActiveTargetWithPendingScan() {
-        val service = Robolectric.buildService(TestCaptureAccessibilityService::class.java).create().get()
-        service.resetLongShotStateForTest()
-        CaptureSettingsStore.setFloatingBarFirstEnabled(service, true)
-
-        val coordinator = mockk<LongCaptureSessionCoordinator>(relaxed = true)
-        every { coordinator.startOverActiveTarget(any(), any(), any()) } returns true
-        service.setLongCaptureCoordinatorForTest(coordinator)
-
-        val scanGate = CompletableDeferred<List<RedactionItem>>()
-        PrivacyDetectorRegistry.activeDetector = object : PrivacyDetector {
-            override suspend fun detect(bitmap: Bitmap): List<RedactionItem> = scanGate.await()
-        }
-
-        val frame = track(Bitmap.createBitmap(120, 240, Bitmap.Config.ARGB_8888))
-        service.deliverResultForTest(
-            CaptureResult(
-                bitmap = frame,
-                source = CaptureSource.OHO_SHORTCUT,
-                capturedAtMillis = 50_001L,
-                elapsedMs = 20L,
-                appliedDelayMs = 0L,
-                statusBarHeightPx = 0
-            )
-        )
-
-        val bar = service.lastFloatingBar!!
-        bar.triggerScrollCapture()
-
-        assertFalse(bar.isShowing)
-        verify(exactly = 1) {
-            coordinator.startOverActiveTarget(
-                request = match { it.capturedAtMillis == 50_001L && it.frame1NeedsScan },
-                activeTargetPackage = any(),
-                pendingFrame1Scan = match { it != null }
-            )
-        }
-        scanGate.complete(emptyList())
-    }
-
-    @Test
-    fun requestCapture_dismissesVisibleFloatingBarWithAtLeast65msShutterClearance() {
-        val service = Robolectric.buildService(TestCaptureAccessibilityService::class.java).create().get()
-        service.resetLongShotStateForTest()
-        CaptureSettingsStore.setFloatingBarFirstEnabled(service, true)
-
-        PrivacyDetectorRegistry.activeDetector = object : PrivacyDetector {
-            override suspend fun detect(bitmap: Bitmap): List<RedactionItem> = emptyList()
-        }
-
-        // Advance Robolectric clock past 1100ms MIN_CAPTURE_INTERVAL_MS so cooldownWait == 0ms
-        shadowOf(Looper.getMainLooper()).idleFor(1500, TimeUnit.MILLISECONDS)
-
-        val frame = track(Bitmap.createBitmap(120, 240, Bitmap.Config.ARGB_8888))
-        service.deliverResultForTest(
-            CaptureResult(
-                bitmap = frame,
-                source = CaptureSource.OHO_SHORTCUT,
-                capturedAtMillis = 60_001L,
-                elapsedMs = 20L,
-                appliedDelayMs = 0L,
-                statusBarHeightPx = 0
-            )
-        )
-        val bar = service.lastFloatingBar!!
-        assertTrue(bar.isShowing)
-
-        val takeScreenshotCount = AtomicInteger(0)
-        service.rawTakeScreenshotHook = { takeScreenshotCount.incrementAndGet() }
-
-        service.requestCapture(source = CaptureSource.OHO_SHORTCUT, delayMs = 0L)
-
-        assertFalse("Floating bar must be dismissed immediately on new capture", bar.isShowing)
-        assertEquals(1, bar.dismissCalls)
-
-        shadowOf(Looper.getMainLooper()).idleFor(50, TimeUnit.MILLISECONDS)
-        assertEquals("takeScreenshot must wait >= 65ms after dismissing floating bar", 0, takeScreenshotCount.get())
-
-        shadowOf(Looper.getMainLooper()).idleFor(20, TimeUnit.MILLISECONDS)
-        assertEquals(1, takeScreenshotCount.get())
+        assertEquals("ERR", service.launchedTargetResults.last().error?.code)
     }
 
     private class FakeScreenshotHandle(
@@ -803,194 +516,15 @@ class SafeShotLongCaptureServiceTest {
         override fun closeBuffer() = onClose()
     }
 
-    class FakePostCaptureFloatingBarController(
-        context: Context,
-        isDarkTheme: Boolean,
-        private val scrollClick: () -> Unit,
-        private val editClick: () -> Unit,
-        private val shareClick: () -> Unit,
-        private val saveClick: () -> Unit,
-        private val dismissClick: () -> Unit,
-        private val autoDismissClick: () -> Unit
-    ) : PostCaptureFloatingBarController(
-        context = context,
-        isDarkTheme = isDarkTheme,
-        onScrollCaptureClicked = scrollClick,
-        onEditClicked = editClick,
-        onShareClicked = shareClick,
-        onSaveClicked = saveClick,
-        onDismissClicked = dismissClick,
-        onAutoDismissed = autoDismissClick
-    ) {
-        private var showing = false
-        var showCalls = 0
-        var dismissCalls = 0
-        var lastIsScanning = false
-        var lastMaskedCount = 0
-        var lastScanFailed = false
-        val busyHints = mutableListOf<String>()
-
-        override val isShowing: Boolean
-            get() = showing
-
-        var returnOnShow = true
-
-        override fun show(previewBitmap: Bitmap?, autoDismissMs: Long): Boolean {
-            showCalls++
-            showing = returnOnShow
-            return returnOnShow
-        }
-
-        override fun updateScanState(isScanning: Boolean, maskedCount: Int, scanFailed: Boolean) {
-            lastIsScanning = isScanning
-            lastMaskedCount = maskedCount
-            lastScanFailed = scanFailed
-        }
-
-        override fun setActionBusy(statusHint: String) {
-            busyHints.add(statusHint)
-        }
-
-        override fun clearActionBusy(statusHint: String?, restartAutoDismissMs: Long) = Unit
-
-        override fun dismiss() {
-            dismissCalls++
-            showing = false
-        }
-
-        fun triggerScrollCapture() = scrollClick()
-        fun triggerEdit() = editClick()
-        fun triggerShare() = shareClick()
-        fun triggerSave() = saveClick()
-    }
-
-    class FakeSafeExporter : SafeExporter {
-        var galleryExportCalls = 0
-        var shareCacheExportCalls = 0
-        var lastDocument: EditorDocument? = null
-
-        override suspend fun export(
-            original: Bitmap,
-            document: EditorDocument,
-            statusBarHeightPx: Int,
-            saveOriginal: Boolean,
-            exportStyle: RedactionExportStyle,
-            isDarkTheme: Boolean
-        ): Result<ExportResult> {
-            galleryExportCalls++
-            lastDocument = document
-            val uri = Uri.parse("content://media/external/images/media/101")
-            return Result.success(ExportResult(originalUri = uri, redactedUri = uri))
-        }
-
-        override suspend fun exportTiles(
-            tiles: List<CaptureTile>,
-            document: EditorDocument,
-            statusBarHeightPx: Int,
-            saveOriginal: Boolean,
-            exportStyle: RedactionExportStyle,
-            isDarkTheme: Boolean
-        ): Result<ExportResult> {
-            galleryExportCalls++
-            lastDocument = document
-            val uri = Uri.parse("content://media/external/images/media/102")
-            return Result.success(ExportResult(originalUri = uri, redactedUri = uri))
-        }
-
-        override suspend fun exportToCacheForShare(
-            original: Bitmap,
-            document: EditorDocument,
-            statusBarHeightPx: Int,
-            exportStyle: RedactionExportStyle,
-            isDarkTheme: Boolean
-        ): Result<ShareCacheExportResult> {
-            shareCacheExportCalls++
-            lastDocument = document
-            return Result.success(
-                ShareCacheExportResult(
-                    uri = Uri.parse("content://com.safeshot.app.fileprovider/shared/test.png"),
-                    file = File("test.png")
-                )
-            )
-        }
-
-        override suspend fun exportTilesToCacheForShare(
-            tiles: List<CaptureTile>,
-            document: EditorDocument,
-            statusBarHeightPx: Int,
-            exportStyle: RedactionExportStyle,
-            isDarkTheme: Boolean
-        ): Result<ShareCacheExportResult> {
-            shareCacheExportCalls++
-            lastDocument = document
-            return Result.success(
-                ShareCacheExportResult(
-                    uri = Uri.parse("content://com.safeshot.app.fileprovider/shared/test_tiles.png"),
-                    file = File("test_tiles.png")
-                )
-            )
-        }
-    }
-
     open class TestCaptureAccessibilityService : SafeShotAccessibilityService() {
         internal var dispatchHandler: (((LongShotScreenshotHandle) -> Unit, (Int) -> Unit) -> Unit)? = null
-        var rawTakeScreenshotHook: (() -> Unit)? = null
-        var lastFloatingBar: FakePostCaptureFloatingBarController? = null
-        var createdFloatingBarsCount = 0
-        var nextShowResult = true
-        val fakeExporter = FakeSafeExporter()
-        val launchedExternalIntents = mutableListOf<Intent>()
         val launchedTargetResults = mutableListOf<CaptureResult>()
-        var editorDirectLaunchCalls = 0
 
         override fun dispatchLongShotScreenshot(
             onSuccess: (LongShotScreenshotHandle) -> Unit,
             onFailure: (Int) -> Unit
         ) {
             dispatchHandler?.invoke(onSuccess, onFailure)
-        }
-
-        override fun takeScreenshot(
-            displayId: Int,
-            executor: Executor,
-            callback: TakeScreenshotCallback
-        ) {
-            rawTakeScreenshotHook?.invoke()
-        }
-
-        override fun createPostCaptureFloatingBar(
-            isDarkTheme: Boolean,
-            onScrollCaptureClicked: () -> Unit,
-            onEditClicked: () -> Unit,
-            onShareClicked: () -> Unit,
-            onSaveClicked: () -> Unit,
-            onDismissClicked: () -> Unit,
-            onAutoDismissed: () -> Unit
-        ): PostCaptureFloatingBarController {
-            createdFloatingBarsCount++
-            return FakePostCaptureFloatingBarController(
-                context = this,
-                isDarkTheme = isDarkTheme,
-                scrollClick = onScrollCaptureClicked,
-                editClick = onEditClicked,
-                shareClick = onShareClicked,
-                saveClick = onSaveClicked,
-                dismissClick = onDismissClicked,
-                autoDismissClick = onAutoDismissed
-            ).also {
-                it.returnOnShow = nextShowResult
-                lastFloatingBar = it
-            }
-        }
-
-        override fun createSafeExporter(): SafeExporter = fakeExporter
-
-        override fun startExternalActivity(intent: Intent) {
-            launchedExternalIntents.add(intent)
-        }
-
-        override fun launchEditorDirectly() {
-            editorDirectLaunchCalls++
         }
 
         override fun launchTargetActivityForTest(

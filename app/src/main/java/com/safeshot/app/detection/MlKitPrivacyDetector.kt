@@ -13,15 +13,20 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.safeshot.app.model.RedactionItem
 import com.safeshot.app.model.RedactionSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.max
@@ -30,6 +35,7 @@ import kotlin.math.min
 /**
  * 100% offline Layer 4 privacy detector powered by bundled ML Kit models:
  * - Chinese + Latin Text Recognition + SensitiveTextRuleEngine
+ * - Optional ONNX NER with an independent soft timeout so slow NER never drops regex/vision hits
  * - Fast Face Detection (catches portraits and chat avatars)
  * - QR & Barcode Scanning (payment codes, profile codes, shipping barcodes)
  *
@@ -38,6 +44,14 @@ import kotlin.math.min
 class MlKitPrivacyDetector @JvmOverloads constructor(
     private val customKeywordsProvider: () -> List<String> = { emptyList() }
 ) : PrivacyDetector {
+
+    internal var nerSoftTimeoutMs: Long = DEFAULT_NER_SOFT_TIMEOUT_MS
+    internal var ocrProviderOverride: (suspend (Bitmap) -> Text?)? = null
+    internal var faceProviderOverride: (suspend (Bitmap) -> List<RedactionItem>)? = null
+    internal var barcodeProviderOverride: (suspend (Bitmap) -> List<RedactionItem>)? = null
+    internal var nerExtractorOverride: ((ocrText: Text, imgW: Int, imgH: Int, deadlineNanoTime: Long?) -> List<RedactionItem>)? = null
+
+    private val nerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     @Volatile
     private var onnxNerDetector: OnnxNerDetector? = null
@@ -74,36 +88,35 @@ class MlKitPrivacyDetector @JvmOverloads constructor(
             return@coroutineScope emptyList()
         }
 
-        val inputImage = InputImage.fromBitmap(bitmap, 0)
         val imgW = bitmap.width
         val imgH = bitmap.height
+        val needsInputImage = ocrProviderOverride == null ||
+            faceProviderOverride == null ||
+            barcodeProviderOverride == null
+        val inputImage = if (needsInputImage) InputImage.fromBitmap(bitmap, 0) else null
 
         val ocrDeferred = async {
             try {
                 val customKeywords = customKeywordsProvider()
-                val ocrText = textRecognizer.process(inputImage).awaitResult()
+                val ocrText = ocrProviderOverride?.invoke(bitmap)
+                    ?: textRecognizer.process(inputImage!!).awaitResult()
+                    ?: return@async emptyList()
                 val regexItems = SensitiveTextRuleEngine.extractFromOcr(ocrText, imgW, imgH, customKeywords)
-                val nerItems = try {
-                    onnxNerDetector?.extractFromOcr(ocrText, imgW, imgH).orEmpty()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (e: Throwable) {
-                    Log.w(TAG, "ONNX NER extraction failed", e)
-                    emptyList()
-                }
+                val nerItems = runNerWithSoftTimeout(ocrText, imgW, imgH)
                 val dedupedOcr = deduplicateOverlapping(regexItems + nerItems)
                 expandAndSeparateOcrItems(dedupedOcr, imgW, imgH)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
-                Log.w(TAG, "ML Kit Chinese OCR failed", e)
+                runCatching { Log.w(TAG, "ML Kit Chinese OCR failed", e) }
                 emptyList()
             }
         }
 
         val faceDeferred = async {
             try {
-                val faces = faceDetector.process(inputImage).awaitResult()
+                faceProviderOverride?.let { return@async it.invoke(bitmap) }
+                val faces = faceDetector.process(inputImage!!).awaitResult()
                 faces.mapIndexedNotNull { idx, face ->
                     val b = face.boundingBox
                     val padX = b.width() * 0.08f
@@ -126,14 +139,15 @@ class MlKitPrivacyDetector @JvmOverloads constructor(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
-                Log.w(TAG, "ML Kit Face Detection failed", e)
+                runCatching { Log.w(TAG, "ML Kit Face Detection failed", e) }
                 emptyList()
             }
         }
 
         val barcodeDeferred = async {
             try {
-                val barcodes = barcodeScanner.process(inputImage).awaitResult()
+                barcodeProviderOverride?.let { return@async it.invoke(bitmap) }
+                val barcodes = barcodeScanner.process(inputImage!!).awaitResult()
                 barcodes.mapIndexedNotNull { idx, barcode ->
                     val b = barcode.boundingBox ?: return@mapIndexedNotNull null
                     val pad = max(4f, min(b.width(), b.height()) * 0.04f)
@@ -156,13 +170,69 @@ class MlKitPrivacyDetector @JvmOverloads constructor(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
-                Log.w(TAG, "ML Kit Barcode Scanning failed", e)
+                runCatching { Log.w(TAG, "ML Kit Barcode Scanning failed", e) }
                 emptyList()
             }
         }
 
         val combined = ocrDeferred.await() + faceDeferred.await() + barcodeDeferred.await()
         deduplicateOverlapping(combined)
+    }
+
+    /**
+     * Runs ONNX NER on a detached supervisor scope with an independent soft timeout so a slow
+     * blocking JNI call or dense-text chunking never stalls or discards fast regex/vision hits.
+     */
+    private suspend fun runNerWithSoftTimeout(
+        ocrText: Text,
+        imgW: Int,
+        imgH: Int
+    ): List<RedactionItem> {
+        if (nerSoftTimeoutMs <= 0L) return emptyList()
+
+        val extractor: ((Text, Int, Int, Long?) -> List<RedactionItem>) = nerExtractorOverride
+            ?: onnxNerDetector?.let { detector ->
+                { text, w, h, deadlineNanos ->
+                    detector.extractFromOcr(
+                        ocrText = text,
+                        imageWidth = w,
+                        imageHeight = h,
+                        deadlineNanoTime = deadlineNanos,
+                        allowBlockingModelLoad = false
+                    )
+                }
+            }
+            ?: return emptyList()
+
+        val deadlineNanos = System.nanoTime() + nerSoftTimeoutMs * 1_000_000L
+        val nerDeferred = nerScope.async {
+            try {
+                extractor(ocrText, imgW, imgH, deadlineNanos)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                runCatching { Log.w(TAG, "ONNX NER extraction failed", e) }
+                emptyList()
+            }
+        }
+
+        val result = try {
+            withTimeoutOrNull(nerSoftTimeoutMs) {
+                nerDeferred.await()
+            }
+        } catch (ce: CancellationException) {
+            nerDeferred.cancel()
+            throw ce
+        }
+
+        if (result == null) {
+            nerDeferred.cancel()
+            runCatching {
+                Log.d(TAG, "ONNX NER soft-timed out after ${nerSoftTimeoutMs}ms; preserving regex/vision detections")
+            }
+            return emptyList()
+        }
+        return result
     }
 
     /**
@@ -285,6 +355,7 @@ class MlKitPrivacyDetector @JvmOverloads constructor(
 
     companion object {
         private const val TAG = "MlKitPrivacyDetector"
+        const val DEFAULT_NER_SOFT_TIMEOUT_MS = 1200L
 
         private fun isMostlyContained(inner: RectF, outer: RectF): Boolean {
             val innerArea = inner.width() * inner.height()
