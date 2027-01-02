@@ -37,3 +37,11 @@
 -dontwarn javax.annotation.**
 -dontwarn org.checkerframework.**
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement
+
+# Shizuku & HiddenApiBypass reflection / Binder IPC
+-keep class rikka.shizuku.** { *; }
+-keep class moe.shizuku.** { *; }
+-keep class org.lsposed.hiddenapibypass.** { *; }
+-dontwarn rikka.shizuku.**
+-dontwarn moe.shizuku.**
+-dontwarn org.lsposed.hiddenapibypass.**

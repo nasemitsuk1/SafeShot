@@ -83,14 +83,20 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.safeshot.app.animation.AnimationSandboxGenerator
 import com.safeshot.app.animation.LumaVeilThemeMode
 import com.safeshot.app.animation.RedactionExportStyle
+import com.safeshot.app.bypass.BypassController
+import com.safeshot.app.bypass.BypassTrigger
 import com.safeshot.app.capture.CaptureSessionStore
 import com.safeshot.app.capture.CaptureSettingsStore
 import com.safeshot.app.capture.SafeShotAccessibilityService
+import com.safeshot.app.core.shizuku.ShizukuBridge
 import com.safeshot.app.detection.AlwaysHideKeyword
 import com.safeshot.app.detection.AlwaysHideKeywordStore
 import com.safeshot.app.detection.PrivacyDetectorRegistry
 import com.safeshot.app.export.MediaStoreSafeExporter
 import com.safeshot.app.notification.LiveCaptureCapsuleManager
+import com.safeshot.app.ui.sections.BypassChargingSection
+import com.safeshot.app.ui.sections.MiniFloatSection
+import com.safeshot.app.ui.sections.ShizukuSection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -104,6 +110,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         PrivacyDetectorRegistry.configure(applicationContext)
         PrivacyDetectorRegistry.ensureInitialized(applicationContext)
+        ShizukuBridge.registerListeners(applicationContext)
         enableEdgeToEdge()
         setContent {
             SafeShotTheme {
@@ -233,6 +240,7 @@ private fun MainSetupScreenContent(
     val isServiceRunning by SafeShotAccessibilityService.isRunning.collectAsState()
 
     var batteryExempt by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+    var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var saveOriginal by remember { mutableStateOf(CaptureSettingsStore.getSaveOriginalEnabled(context)) }
     var exportStyle by remember { mutableStateOf(CaptureSettingsStore.getRedactionExportStyle(context)) }
     var autoCropStatusBar by remember { mutableStateOf(CaptureSettingsStore.getAutoCropStatusBar(context)) }
@@ -298,8 +306,11 @@ private fun MainSetupScreenContent(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 batteryExempt = isIgnoringBatteryOptimizations(context)
+                hasOverlayPermission = Settings.canDrawOverlays(context)
                 hasNotifPermission = LiveCaptureCapsuleManager.hasPostNotificationsPermission(context)
                 canPromote = LiveCaptureCapsuleManager.canPostPromotedNotifications(context)
+                ShizukuBridge.refresh(context)
+                BypassController.refresh(context, BypassTrigger.UI_RESUME)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -664,6 +675,11 @@ private fun MainSetupScreenContent(
                     }
                 )
             }
+
+            // Shared Shizuku backend + personal One UI tools
+            ShizukuSection()
+            MiniFloatSection(hasOverlayPermission = hasOverlayPermission)
+            BypassChargingSection()
 
             Spacer(modifier = Modifier.height(72.dp))
         }

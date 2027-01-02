@@ -19,6 +19,7 @@ import android.view.Display
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import com.safeshot.app.bypass.BypassController
 import com.safeshot.app.capture.longshot.LongCaptureSessionCoordinator
 import com.safeshot.app.capture.longshot.LongCaptureStartRequest
 import com.safeshot.app.detection.PrivacyDetectorRegistry
@@ -80,6 +81,7 @@ open class SafeShotAccessibilityService : AccessibilityService() {
         )
         instance = this
         _isRunning.value = true
+        runCatching { BypassController.syncGuardService(applicationContext) }
         PrivacyDetectorRegistry.ensureInitialized(applicationContext)
         registerAccessibilityShortcutCallback()
     }
@@ -141,6 +143,7 @@ open class SafeShotAccessibilityService : AccessibilityService() {
             instance = null
         }
         _isRunning.value = false
+        runCatching { BypassController.syncGuardService(applicationContext) }
         return super.onUnbind(intent)
     }
 
@@ -154,6 +157,7 @@ open class SafeShotAccessibilityService : AccessibilityService() {
             instance = null
         }
         _isRunning.value = false
+        runCatching { BypassController.syncGuardService(applicationContext) }
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }

@@ -11,4 +11,26 @@
             android:targetClass="com.safeshot.app.capture.CaptureTriggerActivity"
             android:targetPackage="com.safeshot.app" />
     </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_minifloat"
+        android:shortcutId="minifloat_float_current"
+        android:shortcutLongLabel="@string/shortcut_minifloat_float_long"
+        android:shortcutShortLabel="@string/shortcut_minifloat_float_short">
+        <intent
+            android:action="com.safeshot.app.minifloat.ACTION_FLOAT_CURRENT"
+            android:targetClass="com.safeshot.app.minifloat.MiniFloatShortcutActivity"
+            android:targetPackage="com.safeshot.app" />
+    </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_minifloat"
+        android:shortcutId="minifloat_swap_apps"
+        android:shortcutLongLabel="@string/shortcut_minifloat_swap_long"
+        android:shortcutShortLabel="@string/shortcut_minifloat_swap_short">
+        <intent
+            android:action="com.safeshot.app.minifloat.ACTION_SWAP"
+            android:targetClass="com.safeshot.app.minifloat.MiniFloatShortcutActivity"
+            android:targetPackage="com.safeshot.app" />
+    </shortcut>
 </shortcuts>

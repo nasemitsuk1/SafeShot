@@ -109,6 +109,11 @@ dependencies {
     // Layer 4b: 100% offline ONNX Runtime for Chinese NER (CLUENER2020 INT8)
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 
+    // Shared Shizuku bridge for MiniFloat and One UI Bypass Charging
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
+
     testImplementation("junit:junit:4.13.2")
     testImplementation("io.mockk:mockk:1.13.13")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")

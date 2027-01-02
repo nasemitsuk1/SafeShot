@@ -6,5 +6,10 @@
     <string name="tile_label">SafeShot</string>
     <string name="shortcut_capture_short">Quick Capture</string>
     <string name="shortcut_capture_long">SafeShot : Quick Capture</string>
+    <string name="shortcut_minifloat_float_short">Float Current</string>
+    <string name="shortcut_minifloat_float_long">MiniFloat : Float Current App</string>
+    <string name="shortcut_minifloat_swap_short">Swap Floating</string>
+    <string name="shortcut_minifloat_swap_long">MiniFloat : Swap Main &amp; Floating</string>
+    <string name="tile_bypass_label">Bypass Charge</string>
     <string name="share_receiver_label">Redact with SafeShot</string>
 </resources>
